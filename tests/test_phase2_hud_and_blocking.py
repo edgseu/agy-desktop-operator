@@ -7,8 +7,10 @@ import json
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from agy_desktop_use.control import send_control_command
+from agy_desktop_use.input.keyboard import KeyboardDriver
 from agy_desktop_use.server import create_server
 
 
@@ -42,10 +44,12 @@ def test_blocking_approval_through_mcp_tool_approve_and_deny(tmp_path: Path) -> 
 
         t = threading.Thread(target=_approve_later, daemon=True)
         t.start()
-        res = asyncio.run(srv.call_tool("read_clipboard", {}))
+        with patch.object(KeyboardDriver, "read_clipboard", return_value="mock-clip"):
+            res = asyncio.run(srv.call_tool("read_clipboard", {}))
         t.join(timeout=2.0)
         payload = res.structured_content or json.loads(res.content[0].text)
         assert payload.get("ok") is True
+        assert payload.get("text") == "mock-clip"
 
         # 2. Deny flow via control.sock
         def _deny_later() -> None:
