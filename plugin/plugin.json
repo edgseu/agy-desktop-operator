@@ -1,9 +1,9 @@
 {
   "name": "desktop-use",
   "displayName": "Desktop Use",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "logo": "assets/logo.svg",
-  "description": "See and operate Linux desktop GUI apps (Watch Mode on Hyprland or Background Mode on Headless Sway) with in-chat Freedom Level controls and hard safety rails.",
+  "description": "See and operate Linux desktop GUI apps (Watch Mode on Hyprland or Background Mode on Headless Sway) with Omarchy HUD approvals, token-lean perception, and hard safety rails.",
   "suggestedPrompts": [
     "Open the Desktop Control panel so I can set the freedom level",
     "Inspect what windows are currently open on my desktop",
