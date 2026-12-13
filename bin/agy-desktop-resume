@@ -10,5 +10,7 @@ p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
 if p.exists():
     d = json.loads(p.read_text())
     d["stopped"] = False
+    d["active_until"] = 0
+    d["active_tool"] = ""
     p.write_text(json.dumps(d))
 PY

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,7 +88,13 @@ class PolicyGate:
         self._save_state(state)
         return state
 
-    def _write_status_mirror(self, state: PolicyState, active_tool: str = "") -> None:
+    def _write_status_mirror(
+        self,
+        state: PolicyState,
+        active_tool: str = "",
+        active_until: float = 0.0,
+        background_running: bool = False,
+    ) -> None:
         gstatus = global_status_file()
         gstatus.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -95,12 +102,26 @@ class PolicyGate:
             "mode": state.mode,
             "stopped": state.stopped or self.stop_file.exists() or global_stop_file().exists(),
             "has_pending_approval": state.pending_approval is not None,
+            "background_running": background_running,
             "active_tool": active_tool,
+            "active_until": active_until,
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
         tmp = gstatus.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         tmp.replace(gstatus)
+
+    def mark_activity(
+        self, tool: str, ttl_seconds: float = 15.0, background_running: bool = False
+    ) -> None:
+        self.refresh()
+        until = time.time() + ttl_seconds if ttl_seconds > 0 else 0.0
+        self._write_status_mirror(
+            self.state,
+            active_tool=tool if ttl_seconds > 0 else "",
+            active_until=until,
+            background_running=background_running,
+        )
 
     def _save_state(self, state: PolicyState) -> None:
         tmp = self.state_path.with_suffix(".json.tmp")

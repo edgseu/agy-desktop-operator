@@ -8,8 +8,10 @@ touch "$DIR/STOP"
 python3 - <<'PY' 2>/dev/null || true
 import json, pathlib
 p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
-d = json.loads(p.read_text()) if p.exists() else {"freedom_level": 0, "mode": "watch", "has_pending_approval": False}
+d = json.loads(p.read_text()) if p.exists() else {"freedom_level": 0, "mode": "watch", "has_pending_approval": False, "background_running": False}
 d["stopped"] = True
+d["active_until"] = 0
+d["active_tool"] = ""
 p.write_text(json.dumps(d))
 PY
 

@@ -38,3 +38,20 @@ def test_global_status_mirror_updates(tmp_path: Path) -> None:
     gate.resume()
     data = json.loads(gstatus.read_text(encoding="utf-8"))
     assert data["stopped"] is False
+
+    # Idle by default (active_until == 0)
+    assert data["active_until"] == 0.0
+    assert data["background_running"] is False
+
+    # Active tool sets active_until > 0
+    gate.mark_activity("click", ttl_seconds=15.0, background_running=True)
+    data = json.loads(gstatus.read_text(encoding="utf-8"))
+    assert data["active_tool"] == "click"
+    assert data["active_until"] > 0
+    assert data["background_running"] is True
+
+    # Clearing activity resets active_until to 0
+    gate.mark_activity("", ttl_seconds=0.0, background_running=False)
+    data = json.loads(gstatus.read_text(encoding="utf-8"))
+    assert data["active_until"] == 0.0
+    assert data["background_running"] is False

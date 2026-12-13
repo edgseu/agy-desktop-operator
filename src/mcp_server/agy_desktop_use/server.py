@@ -172,6 +172,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("inspect_ui", decision, win=win)
         if not decision.allowed:
             return {"allowed": False, "reason": decision.reason}
+        gate.mark_activity("inspect_ui", background_running=sway.is_running())
         elements = perception.inspect_ui(win, max_depth=max_depth)
         last_elements[win.stable_id] = elements
         return {"window": win.model_dump(), "elements": [e.model_dump() for e in elements]}
@@ -187,6 +188,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         if not decision.allowed:
             return {"allowed": False, "reason": decision.reason}
 
+        gate.mark_activity("capture_window", background_running=sway.is_running())
         ts = int(time.time() * 1000)
         raw_path = gate.captures_dir / f"win_{win.stable_id}_{ts}.png"
         bk.capture_window(win.stable_id, raw_path)
@@ -249,7 +251,9 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("start_background_session", decision, details={"resolution": resolution})
         if not decision.allowed:
             return decision.model_dump()
-        return sway.start(resolution=resolution)
+        res = sway.start(resolution=resolution)
+        gate.mark_activity("start_background_session", background_running=True)
+        return res
 
     @mcp.tool()
     def stop_background_session(approval_id: str | None = None) -> dict[str, Any]:
@@ -262,7 +266,9 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("stop_background_session", decision)
         if not decision.allowed:
             return decision.model_dump()
-        return sway.stop()
+        res = sway.stop()
+        gate.mark_activity("", ttl_seconds=0.0, background_running=False)
+        return res
 
     # ── Mutating Model-Visible Tools (Policy-Gated) ───────────────────────
 
@@ -360,6 +366,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("click", decision, win=win, details={"x": x, "y": y, "element_id": element_id, "button": button})
         if not decision.allowed:
             return decision.model_dump()
+        gate.mark_activity("click", background_running=sway.is_running())
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
         ew, eh = total_logical_extent(bk.list_monitors())
@@ -387,6 +394,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("drag", decision, win=win)
         if not decision.allowed:
             return decision.model_dump()
+        gate.mark_activity("click", background_running=sway.is_running())
         _ensure_focused_and_assert(win, bk)
         lx1, ly1 = norm_to_window_logical(x1, y1, win)
         lx2, ly2 = norm_to_window_logical(x2, y2, win)
@@ -412,6 +420,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("scroll", decision, win=win, details={"dx": dx, "dy": dy})
         if not decision.allowed:
             return decision.model_dump()
+        gate.mark_activity("click", background_running=sway.is_running())
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
         ew, eh = total_logical_extent(bk.list_monitors())
@@ -438,6 +447,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("type_text", decision, win=win, details={"length": len(text)})
         if not decision.allowed:
             return decision.model_dump()
+        gate.mark_activity("click", background_running=sway.is_running())
         _ensure_focused_and_assert(win, bk)
         is_term = bool(TERMINAL_CLASSES.search(win.window_class))
         keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
@@ -529,7 +539,9 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
     @mcp.tool(meta=APP_ONLY_META)
     def app_stop_background() -> dict[str, Any]:
         """Human-only: stop the Headless Sway background session."""
-        return sway.stop()
+        res = sway.stop()
+        gate.mark_activity("", ttl_seconds=0.0, background_running=False)
+        return res
 
     @mcp.tool(meta=APP_ONLY_META)
     def app_get_preview() -> dict[str, Any]:
