@@ -10,9 +10,12 @@ import json, pathlib
 p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
 d = json.loads(p.read_text()) if p.exists() else {"freedom_level": 0, "mode": "watch", "has_pending_approval": False, "background_running": False}
 d["stopped"] = True
+d["has_pending_approval"] = False
 d["active_until"] = 0
 d["active_tool"] = ""
-p.write_text(json.dumps(d))
+tmp = p.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(d))
+tmp.replace(p)
 PY
 
 if command -v notify-send >/dev/null 2>&1; then

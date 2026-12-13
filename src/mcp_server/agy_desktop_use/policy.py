@@ -64,6 +64,9 @@ def global_stop_file() -> Path:
 
 
 def global_status_file() -> Path:
+    env_path = os.environ.get("AGY_DESKTOP_STATUS_FILE")
+    if env_path:
+        return Path(env_path)
     return Path.home() / ".local" / "share" / "agy-desktop-use" / "status.json"
 
 
@@ -94,17 +97,24 @@ class PolicyGate:
         active_tool: str = "",
         active_until: float = 0.0,
         background_running: bool = False,
+        server_pid: int | None = None,
+        sway_pid: int = 0,
+        clear_pending: bool = False,
     ) -> None:
         gstatus = global_status_file()
         gstatus.parent.mkdir(parents=True, exist_ok=True)
+        has_pending = False if clear_pending else (state.pending_approval is not None)
+        pid_val = os.getpid() if server_pid is None else int(server_pid)
         payload = {
             "freedom_level": state.freedom_level,
             "mode": state.mode,
             "stopped": state.stopped or self.stop_file.exists() or global_stop_file().exists(),
-            "has_pending_approval": state.pending_approval is not None,
+            "has_pending_approval": has_pending,
             "background_running": background_running,
             "active_tool": active_tool,
             "active_until": active_until,
+            "server_pid": pid_val,
+            "sway_pid": int(sway_pid) if background_running else 0,
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
         tmp = gstatus.with_suffix(".json.tmp")
@@ -112,7 +122,11 @@ class PolicyGate:
         tmp.replace(gstatus)
 
     def mark_activity(
-        self, tool: str, ttl_seconds: float = 15.0, background_running: bool = False
+        self,
+        tool: str,
+        ttl_seconds: float = 15.0,
+        background_running: bool = False,
+        sway_pid: int = 0,
     ) -> None:
         self.refresh()
         until = time.time() + ttl_seconds if ttl_seconds > 0 else 0.0
@@ -121,6 +135,32 @@ class PolicyGate:
             active_tool=tool if ttl_seconds > 0 else "",
             active_until=until,
             background_running=background_running,
+            server_pid=os.getpid(),
+            sway_pid=sway_pid,
+        )
+
+    def mark_shutdown(self) -> None:
+        """Clear transient activity, pending approval, and background flags on server exit."""
+        try:
+            self.refresh()
+        except Exception:
+            pass
+        if self.state.pending_approval is not None:
+            self.state.pending_approval = None
+            try:
+                tmp = self.state_path.with_suffix(".json.tmp")
+                tmp.write_text(self.state.model_dump_json(indent=2), encoding="utf-8")
+                tmp.replace(self.state_path)
+            except Exception:
+                pass
+        self._write_status_mirror(
+            self.state,
+            active_tool="",
+            active_until=0.0,
+            background_running=False,
+            server_pid=0,
+            sway_pid=0,
+            clear_pending=True,
         )
 
     def _save_state(self, state: PolicyState) -> None:

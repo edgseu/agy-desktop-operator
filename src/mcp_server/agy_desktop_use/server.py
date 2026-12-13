@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import io
 import json
 import os
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,27 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
     pointer = PointerDriver()
     keyboard = KeyboardDriver()
     last_elements: dict[str, list[UIElement]] = {}
+
+    def _mark_active(tool: str, ttl_seconds: float = 15.0) -> None:
+        bg_status = sway.status()
+        gate.mark_activity(
+            tool,
+            ttl_seconds=ttl_seconds,
+            background_running=bool(bg_status.get("running")),
+            sway_pid=int(bg_status.get("pid") or 0),
+        )
+
+    def _cleanup_on_exit() -> None:
+        try:
+            sway.stop()
+        except Exception:
+            pass
+        try:
+            gate.mark_shutdown()
+        except Exception:
+            pass
+
+    mcp._agy_cleanup = _cleanup_on_exit  # type: ignore[attr-defined]
 
     def _encode_approval_preview(preview_path: str | None) -> str | None:
         if not preview_path or not Path(preview_path).exists():
@@ -172,7 +195,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("inspect_ui", decision, win=win)
         if not decision.allowed:
             return {"allowed": False, "reason": decision.reason}
-        gate.mark_activity("inspect_ui", background_running=sway.is_running())
+        _mark_active("inspect_ui")
         elements = perception.inspect_ui(win, max_depth=max_depth)
         last_elements[win.stable_id] = elements
         return {"window": win.model_dump(), "elements": [e.model_dump() for e in elements]}
@@ -188,7 +211,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         if not decision.allowed:
             return {"allowed": False, "reason": decision.reason}
 
-        gate.mark_activity("capture_window", background_running=sway.is_running())
+        _mark_active("capture_window")
         ts = int(time.time() * 1000)
         raw_path = gate.captures_dir / f"win_{win.stable_id}_{ts}.png"
         bk.capture_window(win.stable_id, raw_path)
@@ -252,7 +275,11 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         if not decision.allowed:
             return decision.model_dump()
         res = sway.start(resolution=resolution)
-        gate.mark_activity("start_background_session", background_running=True)
+        gate.mark_activity(
+            "start_background_session",
+            background_running=True,
+            sway_pid=int(res.get("pid") or 0),
+        )
         return res
 
     @mcp.tool()
@@ -283,6 +310,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("launch_app", decision, details={"command": command, "mode": _active_mode(mode)})
         if not decision.allowed:
             return decision.model_dump()
+        _mark_active("launch_app")
         bk, _ = _backend(mode)
         bk.launch_app(command)
         return {"ok": True, "command": command, "mode": _active_mode(mode)}
@@ -299,6 +327,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("focus_window", decision, win=win)
         if not decision.allowed:
             return decision.model_dump()
+        _mark_active("focus_window")
         bk.focus_window(win.address)
         return {"ok": True, "window_id": win.stable_id}
 
@@ -324,6 +353,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("ui_do_action", decision, win=win, details={"element_id": element_id, "action": action})
         if not decision.allowed:
             return decision.model_dump()
+        _mark_active("ui_do_action")
         target_name = perception.do_atspi_action(win, element_id, action_name=action)
         return {"ok": True, "target": target_name}
 
@@ -366,7 +396,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("click", decision, win=win, details={"x": x, "y": y, "element_id": element_id, "button": button})
         if not decision.allowed:
             return decision.model_dump()
-        gate.mark_activity("click", background_running=sway.is_running())
+        _mark_active("click")
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
         ew, eh = total_logical_extent(bk.list_monitors())
@@ -394,7 +424,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("drag", decision, win=win)
         if not decision.allowed:
             return decision.model_dump()
-        gate.mark_activity("click", background_running=sway.is_running())
+        _mark_active("drag")
         _ensure_focused_and_assert(win, bk)
         lx1, ly1 = norm_to_window_logical(x1, y1, win)
         lx2, ly2 = norm_to_window_logical(x2, y2, win)
@@ -420,7 +450,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("scroll", decision, win=win, details={"dx": dx, "dy": dy})
         if not decision.allowed:
             return decision.model_dump()
-        gate.mark_activity("click", background_running=sway.is_running())
+        _mark_active("scroll")
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
         ew, eh = total_logical_extent(bk.list_monitors())
@@ -447,7 +477,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("type_text", decision, win=win, details={"length": len(text)})
         if not decision.allowed:
             return decision.model_dump()
-        gate.mark_activity("click", background_running=sway.is_running())
+        _mark_active("type_text")
         _ensure_focused_and_assert(win, bk)
         is_term = bool(TERMINAL_CLASSES.search(win.window_class))
         keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
@@ -473,6 +503,7 @@ def create_server(data_dir: Path | str | None = None) -> FastMCP:
         gate.audit("press_keys", decision, win=win, details={"keys": keys, "unfocused": unfocused})
         if not decision.allowed:
             return decision.model_dump()
+        _mark_active("press_keys")
         if unfocused and _active_mode(mode) == "watch" and hasattr(bk, "send_shortcut"):
             mod_names = {"ctrl", "control", "alt", "shift", "super", "meta", "win", "logo"}
             mods = " ".join(k.upper() for k in keys if k.strip().lower() in mod_names)
@@ -565,7 +596,24 @@ def main() -> None:
     parser.add_argument("--data-dir", default=None, help="Persistent state/capture directory")
     args = parser.parse_args()
     server = create_server(data_dir=args.data_dir)
-    server.run()
+    cleanup = getattr(server, "_agy_cleanup", None)
+    if callable(cleanup):
+        atexit.register(cleanup)
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            cleanup()
+            raise SystemExit(0)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _handle_signal)
+            except Exception:
+                pass
+    try:
+        server.run()
+    finally:
+        if callable(cleanup):
+            cleanup()
 
 
 if __name__ == "__main__":

@@ -10,7 +10,10 @@ p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
 if p.exists():
     d = json.loads(p.read_text())
     d["stopped"] = False
+    d["has_pending_approval"] = False
     d["active_until"] = 0
     d["active_tool"] = ""
-    p.write_text(json.dumps(d))
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(p)
 PY
