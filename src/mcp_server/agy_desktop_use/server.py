@@ -375,7 +375,11 @@ def create_server(
         """Open or refresh the Desktop Control UI panel (or show HUD instructions in CLI)."""
         s = gate.refresh()
         wins = _safe_window_summaries()
-        gate.update_runtime(windows=wins)
+        gate.update_runtime(
+            active_tool="desktop_control_panel",
+            ttl_seconds=30.0,
+            windows=wins,
+        )
         return {
             **s.model_dump(),
             "host_kind": host_kind,
@@ -424,6 +428,8 @@ def create_server(
                 continue
             out.append(w.model_dump())
         gate.update_runtime(
+            active_tool="list_windows",
+            ttl_seconds=20.0,
             windows=[
                 {
                     "stable_id": w["stable_id"],
@@ -432,7 +438,7 @@ def create_server(
                     "focused": w["focused"],
                 }
                 for w in out
-            ]
+            ],
         )
         return out
 
@@ -1265,8 +1271,8 @@ def main() -> None:
         data_dir: Path | None = Path(args.data_dir)
         runtime_dir: Path | None = Path(args.data_dir) / "runtime"
     else:
-        data_dir = canonical_data_dir()
-        runtime_dir = canonical_runtime_dir()
+        data_dir = None
+        runtime_dir = None
 
     server = create_server(
         data_dir=data_dir,

@@ -353,14 +353,48 @@ BarWidget {
     }
   }
 
+  function reloadStatus() {
+    if (root.previewVisible) return
+    statusReader.reload()
+    root.parseStatus(statusReader.text())
+  }
+
+  Component.onCompleted: Qt.callLater(function() { root.reloadStatus() })
+
+  ShellIpc {
+    target: "agyDesktop"
+    function sync(): void {
+      root.reloadStatus()
+    }
+  }
+
+  // Synchronous reader (immune to FileView's async reload race on atomic rename).
   FileView {
-    id: statusFile
-    path: root.runtimeDir + "/status.json"
+    id: statusReader
+    path: root.dataDir + "/status.json"
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+
+  // Watch the persistent parent directory so we never miss creation or atomic tmp.replace().
+  FileView {
+    id: statusDirWatch
+    path: root.dataDir
     watchChanges: true
     printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.parseStatus(text())
-    onLoadFailed: root.resetIdle()
+    preload: false
+    onFileChanged: root.reloadStatus()
+  }
+
+  // Also watch status.json directly for in-place modifications.
+  FileView {
+    id: statusFile
+    path: root.dataDir + "/status.json"
+    watchChanges: true
+    printErrors: false
+    preload: false
+    onFileChanged: root.reloadStatus()
   }
 
   WidgetButton {

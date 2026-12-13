@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -173,6 +175,7 @@ class PolicyGate:
             "banner_text": "",
             "windows": [],
         }
+        self._last_ipc_nudge = 0.0
         self.state = self._load_state()
 
     @property
@@ -237,6 +240,27 @@ class PolicyGate:
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
 
+    def _nudge_omarchy_shell(self) -> None:
+        """Fire a non-blocking ShellIpc nudge so BarWidget.qml reloads immediately even across atomic renames."""
+        if self._isolated or os.environ.get("AGY_DESKTOP_NO_NOTIFY") == "1":
+            return
+        now = time.monotonic()
+        if (now - self._last_ipc_nudge) < 0.15:
+            return
+        self._last_ipc_nudge = now
+        exe = shutil.which("omarchy-shell")
+        if not exe:
+            return
+        try:
+            subprocess.Popen(
+                [exe, "agyDesktop", "sync"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
     def _write_status_mirror(self, state: PolicyState, clear_pending: bool = False) -> None:
         payload_str = json.dumps(self._build_status_payload(state, clear_pending=clear_pending))
         primary = self.status_path
@@ -248,6 +272,7 @@ class PolicyGate:
                     self._write_json_atomic(legacy, payload_str)
                 except Exception:
                     pass
+        self._nudge_omarchy_shell()
 
     def update_runtime(
         self,
