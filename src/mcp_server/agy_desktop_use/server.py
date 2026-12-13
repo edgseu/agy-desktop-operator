@@ -1,4 +1,4 @@
-"""FastMCP Stdio Server for agy-desktop-use v0.2 (Unified Control Plane, Blocking Approvals, Dual-Mode)."""
+"""FastMCP Stdio Server for agy-desktop-use v0.2 (Unified Control Plane, Token-Lean Perception & Dual-Mode)."""
 
 from __future__ import annotations
 
@@ -19,12 +19,17 @@ from PIL import Image
 from .backends.hyprland import HyprlandBackend
 from .backends.sway_headless import SwayHeadlessBackend
 from .control import ControlPlaneServer
-from .input.coordinates import norm_to_window_logical, total_logical_extent
+from .input.coordinates import logical_to_virtual_pointer, norm_to_window_logical
 from .input.keyboard import KEY_ALIASES, KeyboardDriver
 from .input.pointer import PointerDriver
 from .models import PolicyDecision, UIElement, WindowInfo
 from .notify import notify_approval_needed, notify_emergency_stop, notify_user_event
-from .perception import PerceptionEngine
+from .perception import (
+    PerceptionEngine,
+    compute_semantic_diff,
+    filter_elements,
+    image_dhash,
+)
 from .policy import (
     TERMINAL_CLASSES,
     PolicyGate,
@@ -80,6 +85,13 @@ def _default_approval_timeout() -> float:
     return 60.0
 
 
+def _format_elements(elements: list[UIElement], *, compact: bool, query: str | None = None, limit: int = 80) -> Any:
+    subset = filter_elements(elements, query=query, limit=limit)
+    if compact:
+        return [e.to_compact_line() for e in subset]
+    return [e.model_dump() for e in subset]
+
+
 def create_server(
     data_dir: Path | str | None = None,
     runtime_dir: Path | str | None = None,
@@ -94,11 +106,15 @@ def create_server(
 
     gate = PolicyGate(data_dir=data_dir, runtime_dir=runtime_dir, host_kind=host_kind)
     hypr = HyprlandBackend()
-    sway = SwayHeadlessBackend(data_dir=gate.runtime_dir)
+
+    def _on_sway_idle_stop() -> None:
+        gate.set_policy(human_takeover=False)
+        gate.update_runtime(active_tool="", ttl_seconds=0.0, background_running=False, sway_pid=0, peek_running=False)
+
+    sway = SwayHeadlessBackend(data_dir=gate.runtime_dir, on_idle_stop=_on_sway_idle_stop)
     perception = PerceptionEngine(captures_dir=gate.captures_dir)
     pointer = PointerDriver()
     keyboard = KeyboardDriver()
-    last_elements: dict[str, list[UIElement]] = {}
 
     def _active_mode(mode: str | None = None) -> str:
         if mode in ("watch", "background"):
@@ -132,7 +148,32 @@ def create_server(
             ttl_seconds=ttl_seconds,
             background_running=bool(bg_status.get("running")),
             sway_pid=int(bg_status.get("pid") or 0),
+            peek_running=bool(bg_status.get("takeover_running")),
         )
+
+    def _start_takeover() -> dict[str, Any]:
+        if not sway.is_running():
+            return {"ok": False, "error": "Background Sway session is not running"}
+
+        def _on_exit() -> None:
+            gate.set_policy(human_takeover=False)
+            gate.update_runtime(peek_running=False)
+
+        res = sway.start_takeover(on_exit=_on_exit)
+        if res.get("ok"):
+            gate.set_policy(human_takeover=True)
+            gate.update_runtime(peek_running=True, banner_kind="info", banner_text="Human Take Over active — close viewer to release")
+        else:
+            hint = res.get("install_hint") or res.get("error", "Take Over unavailable")
+            notify_user_event("info", "Take Over Unavailable", f"{res.get('error', '')} ({hint})")
+            gate.update_runtime(banner_kind="info", banner_text=str(hint)[:120], ttl_seconds=15.0)
+        return res
+
+    def _stop_takeover() -> dict[str, Any]:
+        res = sway.stop_takeover()
+        gate.set_policy(human_takeover=False)
+        gate.update_runtime(peek_running=False, banner_kind="", banner_text="")
+        return res
 
     def _generate_preview_file() -> dict[str, Any]:
         """Generate a compressed JPEG thumbnail (live from Sway if running, else latest capture)."""
@@ -203,6 +244,22 @@ def create_server(
             active = bk.get_active_window()
         gate.assert_focus_lock(win.stable_id, active)
 
+    def _resolve_element(win: WindowInfo, element_id: int) -> UIElement:
+        snap = perception.get_snapshot(win.stable_id)
+        els = snap.elements if snap else perception.inspect_ui(win)
+        match = next((e for e in els if e.element_id == element_id), None)
+        if not match:
+            els = perception.inspect_ui(win)
+            match = next((e for e in els if e.element_id == element_id), None)
+        if not match:
+            raise ValueError(f"element_id {element_id} not found in {win.window_class}")
+        return match
+
+    def _semantic_verify_diff(win: WindowInfo, prev_elements: list[UIElement]) -> dict[str, Any]:
+        time.sleep(0.15)
+        curr_elements = perception.inspect_ui(win)
+        return compute_semantic_diff(prev_elements, curr_elements)
+
     def _evaluate_and_gate(
         tool: str,
         *,
@@ -220,7 +277,7 @@ def create_server(
         mode: str | None = None,
         audit_details: dict[str, Any] | None = None,
     ) -> PolicyDecision:
-        """Single authoritative policy gate with optional in-tool blocking Level 1 approval."""
+        """Single authoritative policy gate with in-tool blocking Level 1 approval."""
         decision = gate.evaluate(
             tool,
             win=win,
@@ -238,7 +295,6 @@ def create_server(
         )
 
         if decision.needs_approval and approval_id is None and timeout_sec > 0 and decision.approval_id:
-            # Surface non-intrusive system notification + live status update for Omarchy HUD.
             gate.update_runtime(
                 active_tool=f"awaiting:{tool}",
                 ttl_seconds=timeout_sec + 5.0,
@@ -277,6 +333,8 @@ def create_server(
         on_stop_background=sway.stop,
         on_refresh_preview=_generate_preview_file,
         on_list_windows=lambda: _safe_window_summaries(),
+        on_takeover_start=_start_takeover,
+        on_takeover_stop=_stop_takeover,
     )
     if start_control_socket:
         control_server.start()
@@ -298,6 +356,8 @@ def create_server(
     mcp._agy_cleanup = _cleanup_on_exit  # type: ignore[attr-defined]
     mcp._agy_gate = gate  # type: ignore[attr-defined]
     mcp._agy_control = control_server  # type: ignore[attr-defined]
+    mcp._agy_perception = perception  # type: ignore[attr-defined]
+    mcp._agy_sway = sway  # type: ignore[attr-defined]
 
     # ── MCP App Resource & Panel ──────────────────────────────────────────
 
@@ -377,23 +437,58 @@ def create_server(
         return out
 
     @mcp.tool()
-    def inspect_ui(window_id: str, max_depth: int = 12, mode: str | None = None) -> dict[str, Any]:
-        """Inspect AT-SPI2 semantic UI tree for a window."""
+    def inspect_ui(
+        window_id: str,
+        max_depth: int = 12,
+        query: str | None = None,
+        diff_only: bool = False,
+        compact: bool = True,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect window-scoped AT-SPI2 semantic UI tree (compact format by default for ~75% fewer tokens)."""
         win, _, _ = _require_window(window_id, mode)
         decision = gate.evaluate("inspect_ui", win=win)
         gate.audit("inspect_ui", decision, win=win)
         if not decision.allowed:
             return {"allowed": False, "reason": decision.reason}
         _mark_active("inspect_ui")
+
+        prev_snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(prev_snap.elements) if prev_snap else []
         elements = perception.inspect_ui(win, max_depth=max_depth)
-        last_elements[win.stable_id] = elements
-        return {"window": win.model_dump(), "elements": [e.model_dump() for e in elements]}
+        snap = perception.get_snapshot(win.stable_id)
+
+        if diff_only and prev_els:
+            return {
+                "window_id": win.stable_id,
+                "window_class": win.window_class,
+                "title": win.title,
+                "snapshot_id": snap.snapshot_id if snap else "",
+                "total_elements": len(elements),
+                "diff": compute_semantic_diff(prev_els, elements),
+            }
+
+        return {
+            "window_id": win.stable_id,
+            "window_class": win.window_class,
+            "title": win.title,
+            "snapshot_id": snap.snapshot_id if snap else "",
+            "total_elements": len(elements),
+            "elements": _format_elements(elements, compact=compact, query=query, limit=80),
+        }
 
     @mcp.tool()
     def capture_window(
-        window_id: str, som: bool = True, ocr: bool = False, mode: str | None = None
+        window_id: str,
+        som: bool = True,
+        ocr: bool = False,
+        region: list[float] | None = None,
+        query: str | None = None,
+        compact: bool = True,
+        skip_if_unchanged: bool = True,
+        mode: str | None = None,
     ) -> dict[str, Any]:
-        """Capture a window screenshot, optionally with Set-of-Mark overlays and OCR."""
+        """Capture a window screenshot with Set-of-Mark overlays, optional region crop, OCR fallback & no-change short-circuit."""
         win, bk, _ = _require_window(window_id, mode)
         decision = gate.evaluate("capture_window", win=win)
         gate.audit("capture_window", decision, win=win)
@@ -405,30 +500,101 @@ def create_server(
         raw_path = gate.captures_dir / f"win_{win.stable_id}_{ts}.png"
         bk.capture_window(win.stable_id, raw_path)
 
+        dhash = image_dhash(raw_path)
+        prev_hash = perception.last_capture_hash(win.stable_id)
+        if skip_if_unchanged and region is None and prev_hash and prev_hash[0] == dhash and Path(prev_hash[1]).exists():
+            raw_path.unlink(missing_ok=True)
+            snap = perception.get_snapshot(win.stable_id)
+            return {
+                "unchanged": True,
+                "image_path": prev_hash[1],
+                "window_id": win.stable_id,
+                "snapshot_id": snap.snapshot_id if snap else "",
+                "element_count": len(snap.elements) if snap else 0,
+            }
+
         elements = perception.inspect_ui(win) if (som or ocr) else []
         if ocr or (som and len(elements) < 3):
-            elements.extend(perception.ocr_elements(raw_path, start_id=len(elements) + 1))
-        if elements:
-            last_elements[win.stable_id] = elements
+            ocr_els = perception.ocr_elements(raw_path, start_id=len(elements) + 1)
+            elements = perception.append_ocr_to_snapshot(win, ocr_els)
 
+        reg_tuple = (
+            (float(region[0]), float(region[1]), float(region[2]), float(region[3]))
+            if region and len(region) == 4
+            else None
+        )
         out_path = raw_path
-        if som:
+        if som or reg_tuple is not None:
             som_path = gate.captures_dir / f"som_{win.stable_id}_{ts}.png"
-            out_path = perception.render_som(raw_path, elements, som_path)
+            out_path = perception.render_som(
+                raw_path,
+                elements if som else [],
+                som_path,
+                region=reg_tuple,
+            )
 
+        if reg_tuple is None:
+            perception.record_capture_hash(win.stable_id, dhash, str(out_path))
+
+        snap = perception.get_snapshot(win.stable_id)
         return {
+            "unchanged": False,
             "image_path": str(out_path),
             "raw_path": str(raw_path),
             "window_id": win.stable_id,
+            "snapshot_id": snap.snapshot_id if snap else "",
             "element_count": len(elements),
-            "elements": [e.model_dump() for e in elements[:80]],
+            "elements": _format_elements(elements, compact=compact, query=query, limit=80),
         }
+
+    @mcp.tool()
+    def capture_screen(
+        monitor: str | None = None,
+        region: list[float] | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Capture full monitor/output (useful for dropdowns, context menus, tooltips, or Background Sway overview)."""
+        eff_mode = _active_mode(mode)
+        bk, _ = _backend(eff_mode)
+        # Refuse full-screen capture in Watch Mode if a hard-blocked window (polkit/1password/hyprlock) is currently focused
+        if eff_mode == "watch":
+            active = bk.get_active_window()
+            if active and (reason := gate.is_window_hard_blocked(active)):
+                decision = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                gate.audit("capture_screen", decision, win=active)
+                return decision.model_dump()
+
+        decision = gate.evaluate("capture_screen", mode_override=eff_mode)
+        gate.audit("capture_screen", decision, details={"monitor": monitor, "mode": eff_mode})
+        if not decision.allowed:
+            return decision.model_dump()
+
+        _mark_active("capture_screen")
+        ts = int(time.time() * 1000)
+        raw_path = gate.captures_dir / f"screen_{eff_mode}_{ts}.png"
+        if eff_mode == "background":
+            bk.capture_output(raw_path, monitor_name=monitor)
+        else:
+            mons = bk.list_monitors()
+            mon_name = monitor or next((m.name for m in mons if m.focused), mons[0].name if mons else "eDP-1")
+            bk.capture_output(mon_name, raw_path)
+
+        out_path = raw_path
+        if region and len(region) == 4:
+            crop_path = gate.captures_dir / f"screen_crop_{eff_mode}_{ts}.png"
+            out_path = perception.render_som(
+                raw_path,
+                [],
+                crop_path,
+                region=(float(region[0]), float(region[1]), float(region[2]), float(region[3])),
+            )
+        return {"image_path": str(out_path), "mode": eff_mode}
 
     @mcp.tool()
     def wait_for_event(
         event_types: list[str] | None = None, timeout_ms: int = 5000, mode: str | None = None
     ) -> dict[str, Any]:
-        """Wait on-demand for a compositor IPC event (zero idle overhead)."""
+        """Wait on-demand for a compositor IPC event (zero idle overhead, zero LLM tokens)."""
         bk, _ = _backend(mode)
         ev = bk.wait_for_event(event_types=event_types, timeout_ms=timeout_ms)
         return {"matched": ev is not None, "event": ev}
@@ -441,6 +607,26 @@ def create_server(
         win, bk, _ = _require_window(window_id, mode)
         changed = bk.wait_for_visual_change(win.stable_id, timeout_ms=timeout_ms)
         return {"changed": changed, "window_id": win.stable_id}
+
+    @mcp.tool()
+    def wait_for_ui(
+        window_id: str,
+        text: str | None = None,
+        role: str | None = None,
+        timeout_ms: int = 5000,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Poll AT-SPI2 locally (zero LLM tokens) until an element matching text/role appears."""
+        win, _, _ = _require_window(window_id, mode)
+        decision = gate.evaluate("wait_for_ui", win=win)
+        if not decision.allowed:
+            return {"allowed": False, "reason": decision.reason}
+        el = perception.wait_for_ui(win, text=text, role=role, timeout_ms=timeout_ms)
+        return {
+            "matched": el is not None,
+            "element": el.to_compact_line() if el else None,
+            "element_id": el.element_id if el else None,
+        }
 
     @mcp.tool()
     def notify_user(
@@ -481,7 +667,7 @@ def create_server(
     def start_background_session(
         resolution: str = "1440x900", approval_id: str | None = None
     ) -> dict[str, Any]:
-        """Start an isolated on-demand Headless Sway session for Background Mode."""
+        """Start an isolated on-demand Headless Sway session for Background Mode (auto-reaps when idle)."""
         decision = _evaluate_and_gate(
             "start_background_session",
             approval_id=approval_id,
@@ -512,6 +698,7 @@ def create_server(
         if not decision.allowed:
             return decision.model_dump()
         res = sway.stop()
+        gate.set_policy(human_takeover=False)
         gate.update_runtime(active_tool="", ttl_seconds=0.0, background_running=False, sway_pid=0, peek_running=False)
         return res
 
@@ -542,7 +729,6 @@ def create_server(
         _mark_active("launch_app")
         bk, _ = _backend(mode)
         bk.launch_app(command, args=args)
-        # In Level 2 Watch Mode, auto-add launched app binary basename to scoped_windows
         if eff_mode == "watch" and gate.refresh().freedom_level == 2:
             base = Path(command.split()[0]).name
             if base:
@@ -574,13 +760,15 @@ def create_server(
         window_id: str,
         element_id: int,
         action: str = "click",
+        verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke an AT-SPI2 widget action directly without moving the mouse."""
+        """Invoke an AT-SPI2 widget action directly without moving the mouse. Set verify='semantic' for compact diff."""
         win, _, _ = _require_window(window_id, mode)
-        elements = last_elements.get(win.stable_id) or perception.inspect_ui(win)
-        el_name = next((e.name for e in elements if e.element_id == element_id), "")
+        snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(snap.elements) if snap else perception.inspect_ui(win)
+        el_name = next((e.name for e in prev_els if e.element_id == element_id), "")
         decision = _evaluate_and_gate(
             "ui_do_action",
             win=win,
@@ -595,7 +783,10 @@ def create_server(
             return decision.model_dump()
         _mark_active("ui_do_action")
         target_name = perception.do_atspi_action(win, element_id, action_name=action)
-        return {"ok": True, "target": target_name}
+        out: dict[str, Any] = {"ok": True, "target": target_name}
+        if verify == "semantic":
+            out["diff"] = _semantic_verify_diff(win, prev_els)
+        return out
 
     @mcp.tool()
     def click(
@@ -605,18 +796,17 @@ def create_server(
         element_id: int | None = None,
         button: str = "left",
         double: bool = False,
+        verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
-        """Click at 0..1000 window-relative coordinates OR by Set-of-Mark element_id."""
+        """Click at 0..1000 window-relative coordinates OR by Set-of-Mark element_id. Set verify='semantic' for compact diff."""
         win, bk, wdisp = _require_window(window_id, mode)
+        snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(snap.elements) if snap else []
         el_name = ""
         if element_id is not None and (x is None or y is None):
-            els = last_elements.get(win.stable_id) or perception.inspect_ui(win)
-            last_elements[win.stable_id] = els
-            match = next((e for e in els if e.element_id == element_id), None)
-            if not match:
-                raise ValueError(f"element_id {element_id} not found in {win.window_class}")
+            match = _resolve_element(win, element_id)
             x = (match.norm_bbox[0] + match.norm_bbox[2]) / 2.0
             y = (match.norm_bbox[1] + match.norm_bbox[3]) / 2.0
             el_name = match.name
@@ -651,9 +841,12 @@ def create_server(
         _mark_active("click")
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
-        ew, eh = total_logical_extent(bk.list_monitors())
-        pointer.click(button, lx, ly, ew, eh, double=double, wayland_display=wdisp)
-        return {"ok": True, "logical": [lx, ly]}
+        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+        pointer.click(button, vx, vy, ew, eh, double=double, wayland_display=wdisp)
+        out: dict[str, Any] = {"ok": True, "logical": [lx, ly]}
+        if verify == "semantic":
+            out["diff"] = _semantic_verify_diff(win, prev_els)
+        return out
 
     @mcp.tool()
     def drag(
@@ -679,10 +872,12 @@ def create_server(
             return decision.model_dump()
         _mark_active("drag")
         _ensure_focused_and_assert(win, bk)
+        mons = bk.list_monitors()
         lx1, ly1 = norm_to_window_logical(x1, y1, win)
         lx2, ly2 = norm_to_window_logical(x2, y2, win)
-        ew, eh = total_logical_extent(bk.list_monitors())
-        pointer.drag(lx1, ly1, lx2, ly2, ew, eh, wayland_display=wdisp)
+        vx1, vy1, ew, eh = logical_to_virtual_pointer(lx1, ly1, mons)
+        vx2, vy2, _, _ = logical_to_virtual_pointer(lx2, ly2, mons)
+        pointer.drag(vx1, vy1, vx2, vy2, ew, eh, wayland_display=wdisp)
         return {"ok": True}
 
     @mcp.tool()
@@ -711,8 +906,8 @@ def create_server(
         _mark_active("scroll")
         _ensure_focused_and_assert(win, bk)
         lx, ly = norm_to_window_logical(x, y, win)
-        ew, eh = total_logical_extent(bk.list_monitors())
-        pointer.scroll(dx, dy, lx, ly, ew, eh, wayland_display=wdisp)
+        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+        pointer.scroll(dx, dy, vx, vy, ew, eh, wayland_display=wdisp)
         return {"ok": True}
 
     @mcp.tool()
@@ -720,11 +915,14 @@ def create_server(
         window_id: str,
         text: str,
         use_clipboard: bool = False,
+        verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
-        """Type text into the target window (subject to terminal sudo/root and file-deletion hard blocks)."""
+        """Type text into the target window (preserves clipboard on paste; terminal sudo/rm hard-blocked)."""
         win, bk, wdisp = _require_window(window_id, mode)
+        snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(snap.elements) if snap else []
         decision = _evaluate_and_gate(
             "type_text",
             win=win,
@@ -741,18 +939,24 @@ def create_server(
         _ensure_focused_and_assert(win, bk)
         is_term = bool(TERMINAL_CLASSES.search(win.window_class))
         keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
-        return {"ok": True}
+        out: dict[str, Any] = {"ok": True}
+        if verify == "semantic":
+            out["diff"] = _semantic_verify_diff(win, prev_els)
+        return out
 
     @mcp.tool()
     def press_keys(
         window_id: str,
         keys: list[str],
         unfocused: bool = False,
+        verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
         """Press a key or key combination (e.g. ['Ctrl', 'l']). Use unfocused=True in Watch Mode to send without stealing focus."""
         win, bk, wdisp = _require_window(window_id, mode)
+        snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(snap.elements) if snap else []
         decision = _evaluate_and_gate(
             "press_keys",
             win=win,
@@ -772,10 +976,189 @@ def create_server(
             raw_key = next((k for k in reversed(keys) if k.strip().lower() not in mod_names), "")
             key = KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip())
             bk.send_shortcut(mods, key, win.address)
-            return {"ok": True, "unfocused": True}
-        _ensure_focused_and_assert(win, bk)
-        keyboard.press_keys(keys, wayland_display=wdisp)
-        return {"ok": True}
+            out: dict[str, Any] = {"ok": True, "unfocused": True}
+        else:
+            _ensure_focused_and_assert(win, bk)
+            keyboard.press_keys(keys, wayland_display=wdisp)
+            out = {"ok": True}
+        if verify == "semantic":
+            out["diff"] = _semantic_verify_diff(win, prev_els)
+        return out
+
+    @mcp.tool()
+    def execute_steps(
+        window_id: str,
+        steps: list[dict[str, Any]],
+        verify: str = "semantic",
+        mode: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a short deterministic sequence (up to 8 steps) in ONE LLM turn & ONE Level 1 approval.
+
+        Supported step dicts:
+          {"op": "click", "element_id": 5} or {"op": "click", "x": 500, "y": 300, "button": "left", "double": false}
+          {"op": "ui_do_action", "element_id": 5, "action": "click"}
+          {"op": "type_text", "text": "hello", "use_clipboard": false}
+          {"op": "press_keys", "keys": ["Return"]}
+          {"op": "scroll", "x": 500, "y": 500, "dx": 0, "dy": 2}
+          {"op": "wait_ms", "ms": 300}
+          {"op": "wait_visual", "timeout_ms": 3000}
+          {"op": "wait_ui", "text": "Done", "role": "button", "timeout_ms": 3000}
+        """
+        if not steps or len(steps) > 8:
+            raise ValueError("steps must contain between 1 and 8 operations")
+        win, bk, wdisp = _require_window(window_id, mode)
+        snap = perception.get_snapshot(win.stable_id)
+        prev_els = list(snap.elements) if snap else []
+
+        # Pre-validate hard safety blocks for EVERY step before requesting approval or executing anything.
+        step_summaries: list[str] = []
+        first_click_xy: tuple[float, float] | None = None
+        for idx, st in enumerate(steps):
+            op = str(st.get("op") or "").strip().lower()
+            if op == "click":
+                el_name = ""
+                if st.get("element_id") is not None and (st.get("x") is None or st.get("y") is None):
+                    el = _resolve_element(win, int(st["element_id"]))
+                    el_name = el.name
+                    cx = (el.norm_bbox[0] + el.norm_bbox[2]) / 2.0
+                    cy = (el.norm_bbox[1] + el.norm_bbox[3]) / 2.0
+                else:
+                    cx, cy = float(st["x"]), float(st["y"])
+                if first_click_xy is None:
+                    first_click_xy = (cx, cy)
+                if reason := gate.check_hard_blocks("click", win=win, element_name=el_name or None):
+                    dec = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                    gate.audit("execute_steps", dec, win=win, details={"failed_step": idx})
+                    return dec.model_dump()
+                step_summaries.append(f"click {el_name or f'({cx:.0f},{cy:.0f})'}")
+            elif op == "ui_do_action":
+                eid = int(st["element_id"])
+                el_name = next((e.name for e in prev_els if e.element_id == eid), "")
+                if reason := gate.check_hard_blocks("ui_do_action", win=win, element_name=el_name or None):
+                    dec = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                    gate.audit("execute_steps", dec, win=win, details={"failed_step": idx})
+                    return dec.model_dump()
+                step_summaries.append(f"atspi {st.get('action', 'click')} #{eid} ({el_name})")
+            elif op == "type_text":
+                txt = str(st.get("text") or "")
+                if reason := gate.check_hard_blocks("type_text", win=win, text=txt):
+                    dec = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                    gate.audit("execute_steps", dec, win=win, details={"failed_step": idx})
+                    return dec.model_dump()
+                step_summaries.append(f"type {len(txt)} chars")
+            elif op == "press_keys":
+                ks = [str(k) for k in (st.get("keys") or [])]
+                if reason := gate.check_hard_blocks("press_keys", win=win, keys=ks):
+                    dec = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                    gate.audit("execute_steps", dec, win=win, details={"failed_step": idx})
+                    return dec.model_dump()
+                step_summaries.append(f"keys {'+'.join(ks)}")
+            elif op == "scroll":
+                step_summaries.append(f"scroll ({st.get('dx', 0)},{st.get('dy', 1)})")
+            elif op in ("wait_ms", "wait_visual", "wait_ui"):
+                step_summaries.append(op)
+            else:
+                raise ValueError(f"Unsupported step op at index {idx}: '{op}'")
+
+        preview = (
+            _make_approval_crop(win, bk, first_click_xy[0], first_click_xy[1])
+            if (first_click_xy and gate.refresh().freedom_level == 1 and approval_id is None)
+            else None
+        )
+        decision = _evaluate_and_gate(
+            "execute_steps",
+            win=win,
+            approval_id=approval_id,
+            action_params={"steps": steps},
+            steps=step_summaries,
+            preview_path=preview,
+            summary=f"Run {len(steps)} steps in {win.window_class}",
+            mode=mode,
+            audit_details={"step_count": len(steps), "steps": step_summaries},
+        )
+        if not decision.allowed:
+            return decision.model_dump()
+
+        _mark_active("execute_steps")
+        executed = 0
+        mons = bk.list_monitors()
+        is_term = bool(TERMINAL_CLASSES.search(win.window_class))
+        for st in steps:
+            if gate.is_stopped():
+                return {"ok": False, "reason": "EMERGENCY_STOP_ACTIVE", "executed": executed}
+            op = str(st.get("op") or "").strip().lower()
+            if op == "click":
+                _ensure_focused_and_assert(win, bk)
+                if st.get("element_id") is not None and (st.get("x") is None or st.get("y") is None):
+                    el = _resolve_element(win, int(st["element_id"]))
+                    cx = (el.norm_bbox[0] + el.norm_bbox[2]) / 2.0
+                    cy = (el.norm_bbox[1] + el.norm_bbox[3]) / 2.0
+                else:
+                    cx, cy = float(st["x"]), float(st["y"])
+                lx, ly = norm_to_window_logical(cx, cy, win)
+                vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, mons)
+                pointer.click(
+                    str(st.get("button", "left")),
+                    vx,
+                    vy,
+                    ew,
+                    eh,
+                    double=bool(st.get("double", False)),
+                    wayland_display=wdisp,
+                )
+            elif op == "ui_do_action":
+                perception.do_atspi_action(win, int(st["element_id"]), action_name=str(st.get("action", "click")))
+            elif op == "type_text":
+                _ensure_focused_and_assert(win, bk)
+                keyboard.type_text(
+                    str(st.get("text") or ""),
+                    use_clipboard=bool(st.get("use_clipboard", False)),
+                    is_terminal=is_term,
+                    wayland_display=wdisp,
+                )
+            elif op == "press_keys":
+                _ensure_focused_and_assert(win, bk)
+                keyboard.press_keys([str(k) for k in (st.get("keys") or [])], wayland_display=wdisp)
+            elif op == "scroll":
+                _ensure_focused_and_assert(win, bk)
+                lx, ly = norm_to_window_logical(float(st.get("x", 500)), float(st.get("y", 500)), win)
+                vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, mons)
+                pointer.scroll(
+                    float(st.get("dx", 0.0)),
+                    float(st.get("dy", 1.0)),
+                    vx,
+                    vy,
+                    ew,
+                    eh,
+                    wayland_display=wdisp,
+                )
+            elif op == "wait_ms":
+                time.sleep(min(5.0, max(0.01, float(st.get("ms", 200)) / 1000.0)))
+            elif op == "wait_visual":
+                bk.wait_for_visual_change(win.stable_id, timeout_ms=int(st.get("timeout_ms", 3000)))
+            elif op == "wait_ui":
+                perception.wait_for_ui(
+                    win,
+                    text=st.get("text"),
+                    role=st.get("role"),
+                    timeout_ms=int(st.get("timeout_ms", 3000)),
+                )
+            executed += 1
+
+        out: dict[str, Any] = {"ok": True, "executed": executed}
+        if verify == "semantic":
+            out["diff"] = _semantic_verify_diff(win, prev_els)
+        elif verify == "visual":
+            ts = int(time.time() * 1000)
+            raw_path = gate.captures_dir / f"win_{win.stable_id}_{ts}.png"
+            bk.capture_window(win.stable_id, raw_path)
+            els = perception.inspect_ui(win)
+            som_path = gate.captures_dir / f"som_{win.stable_id}_{ts}.png"
+            out_path = perception.render_som(raw_path, els, som_path)
+            out["image_path"] = str(out_path)
+            out["elements"] = _format_elements(els, compact=True, limit=40)
+        return out
 
     # ── App-Only Tools (Registered ONLY on hosts enforcing visibility: ["app"]) ──
 
@@ -839,6 +1222,7 @@ def create_server(
         def app_stop_background() -> dict[str, Any]:
             """Human-only: stop the Headless Sway background session."""
             res = sway.stop()
+            gate.set_policy(human_takeover=False)
             gate.update_runtime(active_tool="", ttl_seconds=0.0, background_running=False, sway_pid=0, peek_running=False)
             return res
 

@@ -158,12 +158,16 @@ int main(int argc, char **argv) {
         usleep(15000);
         uint32_t t = now_ms();
         if (dy != 0.0) {
+            int32_t disc_y = (int32_t)(dy > 0.0 ? (dy < 1.0 ? 1 : dy) : (dy > -1.0 ? -1 : dy));
             zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
-            zwlr_virtual_pointer_v1_axis(vp, t, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(dy * 15.0));
+            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                  wl_fixed_from_double(dy * 15.0), disc_y);
         }
         if (dx != 0.0) {
+            int32_t disc_x = (int32_t)(dx > 0.0 ? (dx < 1.0 ? 1 : dx) : (dx > -1.0 ? -1 : dx));
             zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
-            zwlr_virtual_pointer_v1_axis(vp, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(dx * 15.0));
+            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                                  wl_fixed_from_double(dx * 15.0), disc_x);
         }
         zwlr_virtual_pointer_v1_frame(vp);
         wl_display_roundtrip(dpy);

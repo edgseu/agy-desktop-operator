@@ -1,9 +1,10 @@
-"""Wayland keyboard and clipboard driver (wtype + wl-copy + hyprctl sendshortcut)."""
+"""Wayland keyboard and clipboard driver (wtype + wl-copy/wl-paste with clipboard preservation)."""
 
 from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 MODIFIER_MAP = {
     "ctrl": "ctrl",
@@ -73,15 +74,30 @@ class KeyboardDriver:
         text: str,
         use_clipboard: bool = False,
         is_terminal: bool = False,
+        preserve_clipboard: bool = True,
         wayland_display: str | None = None,
     ) -> None:
         env = self._env(wayland_display)
         if use_clipboard or "\n" in text or not text.isascii():
+            previous: str | None = None
+            if preserve_clipboard:
+                try:
+                    previous = self.read_clipboard(wayland_display=wayland_display)
+                except Exception:
+                    previous = None
             self.write_clipboard(text, wayland_display=wayland_display)
-            if is_terminal:
-                self.press_keys(["Ctrl", "Shift", "v"], wayland_display=wayland_display)
-            else:
-                self.press_keys(["Ctrl", "v"], wayland_display=wayland_display)
+            try:
+                if is_terminal:
+                    self.press_keys(["Ctrl", "Shift", "v"], wayland_display=wayland_display)
+                else:
+                    self.press_keys(["Ctrl", "v"], wayland_display=wayland_display)
+            finally:
+                if preserve_clipboard and previous is not None and previous != text:
+                    time.sleep(0.12)
+                    try:
+                        self.write_clipboard(previous, wayland_display=wayland_display)
+                    except Exception:
+                        pass
             return
 
         res = subprocess.run(["wtype", "--", text], env=env, capture_output=True, text=True, timeout=10)

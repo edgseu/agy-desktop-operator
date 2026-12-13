@@ -39,6 +39,24 @@ class WindowInfo(BaseModel):
     focused: bool = False
 
 
+_ROLE_SHORT = {
+    "push button": "btn",
+    "button": "btn",
+    "toggle button": "toggle",
+    "check box": "chk",
+    "radio button": "radio",
+    "combo box": "combo",
+    "menu item": "menu",
+    "check menu item": "menu",
+    "radio menu item": "menu",
+    "spin button": "spin",
+    "page tab": "tab",
+    "list item": "item",
+    "tree item": "tree",
+    "password text": "pwd",
+}
+
+
 class UIElement(BaseModel):
     element_id: int
     role: str
@@ -50,22 +68,24 @@ class UIElement(BaseModel):
     source: Literal["atspi", "ocr"] = "atspi"
 
     def to_compact_line(self) -> str:
-        """Compact single-line representation (~75% fewer tokens than full JSON)."""
+        """Compact single-line representation (~70% fewer tokens than full JSON)."""
         x1, y1, x2, y2 = self.norm_bbox
-        parts = [f"#{self.element_id}", f"[{self.role}]"]
+        rshort = _ROLE_SHORT.get(self.role, self.role)
+        parts = [f"#{self.element_id}", rshort]
         if self.name:
             clean = self.name.replace("\n", " ").replace('"', "'")[:80]
             parts.append(f'"{clean}"')
         if self.value:
             vclean = self.value.replace("\n", " ").replace('"', "'")[:60]
-            parts.append(f'val="{vclean}"')
-        parts.append(f"({x1},{y1},{x2},{y2})")
-        if self.actions:
-            parts.append(f"act={','.join(self.actions[:3])}")
+            parts.append(f'v="{vclean}"')
+        parts.append(f"{x1},{y1},{x2},{y2}")
+        non_default_acts = [a for a in self.actions[:3] if a.lower() != "click"]
+        if non_default_acts:
+            parts.append(f"act={','.join(non_default_acts)}")
         if self.states:
             parts.append(f"st={','.join(self.states[:4])}")
         if self.source == "ocr":
-            parts.append("src=ocr")
+            parts.append("ocr")
         return " ".join(parts)
 
 
