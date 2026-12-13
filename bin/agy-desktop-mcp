@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="/home/edgseu/Projects/agy-desktop-use"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 export PYTHONPATH="${ROOT}/src/mcp_server"
 export AGY_WL_VPTR_BIN="${ROOT}/bin/wl-vptr"
 export AGY_DESKTOP_APP_HTML="${ROOT}/src/ui/dist/index.html"

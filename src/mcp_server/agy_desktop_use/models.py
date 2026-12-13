@@ -1,4 +1,4 @@
-"""Data models for agy-desktop-use."""
+"""Data models for agy-desktop-use v0.2."""
 
 from __future__ import annotations
 
@@ -47,6 +47,26 @@ class UIElement(BaseModel):
     actions: list[str] = Field(default_factory=list)
     norm_bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2) in 0..1000 relative to window
     value: str = ""
+    source: Literal["atspi", "ocr"] = "atspi"
+
+    def to_compact_line(self) -> str:
+        """Compact single-line representation (~75% fewer tokens than full JSON)."""
+        x1, y1, x2, y2 = self.norm_bbox
+        parts = [f"#{self.element_id}", f"[{self.role}]"]
+        if self.name:
+            clean = self.name.replace("\n", " ").replace('"', "'")[:80]
+            parts.append(f'"{clean}"')
+        if self.value:
+            vclean = self.value.replace("\n", " ").replace('"', "'")[:60]
+            parts.append(f'val="{vclean}"')
+        parts.append(f"({x1},{y1},{x2},{y2})")
+        if self.actions:
+            parts.append(f"act={','.join(self.actions[:3])}")
+        if self.states:
+            parts.append(f"st={','.join(self.states[:4])}")
+        if self.source == "ocr":
+            parts.append("src=ocr")
+        return " ".join(parts)
 
 
 class PendingApproval(BaseModel):
@@ -54,9 +74,25 @@ class PendingApproval(BaseModel):
     action: str
     window_id: str
     window_class: str
+    window_title: str = ""
     summary: str
+    action_hash: str = ""
     preview_path: str | None = None
+    steps: list[str] = Field(default_factory=list)
     created_at: str
+    expires_at: float = 0.0
+
+
+class ApprovedToken(BaseModel):
+    approval_id: str
+    action_hash: str
+    expires_at: float
+
+
+class ApprovalResolution(BaseModel):
+    approval_id: str
+    decision: Literal["approved", "trusted_app", "denied"]
+    resolved_at: float
 
 
 class PolicyState(BaseModel):
@@ -64,9 +100,14 @@ class PolicyState(BaseModel):
     mode: Literal["watch", "background"] = "watch"
     subagent_model: Literal["inherit", "flash", "pro"] = "inherit"
     scoped_windows: list[str] = Field(default_factory=list)
+    read_clipboard_level: int = Field(default=1, ge=0, le=1)
     stopped: bool = False
+    human_takeover: bool = False
     pending_approval: PendingApproval | None = None
+    approved_tokens: list[ApprovedToken] = Field(default_factory=list)
+    # Backward-compatible field retained only for migration of old state.json files.
     approved_ids: list[str] = Field(default_factory=list)
+    last_resolution: ApprovalResolution | None = None
 
 
 class PolicyDecision(BaseModel):

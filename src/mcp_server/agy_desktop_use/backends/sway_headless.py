@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -251,7 +252,7 @@ class SwayHeadlessBackend:
     def focus_window(self, window_id: str) -> None:
         self._swaymsg([f"[con_id={window_id}]", "focus"])
 
-    def launch_app(self, command: str) -> None:
+    def launch_app(self, command: str, args: list[str] | None = None) -> None:
         if not self._wayland_display or not self._swaysock:
             raise RuntimeError("Background Sway session is not running")
         env = os.environ.copy()
@@ -261,8 +262,11 @@ class SwayHeadlessBackend:
         env["QT_ACCESSIBILITY"] = "1"
         env["MOZ_ENABLE_WAYLAND"] = "1"
         env["ELECTRON_OZONE_PLATFORM_HINT"] = "auto"
+        argv = [command, *args] if args else shlex.split(command)
+        if not argv:
+            raise ValueError("Empty launch_app command")
         subprocess.Popen(
-            ["sh", "-c", command],
+            argv,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

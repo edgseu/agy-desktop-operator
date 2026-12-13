@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -97,8 +98,9 @@ class HyprlandBackend:
     def send_shortcut(self, mods: str, key: str, address: str) -> None:
         self._hyprctl(["dispatch", "sendshortcut", f"{mods},{key},address:{address}"])
 
-    def launch_app(self, command: str) -> None:
-        self._hyprctl(["dispatch", "exec", command])
+    def launch_app(self, command: str, args: list[str] | None = None) -> None:
+        full = shlex.join([command, *args]) if args else command
+        self._hyprctl(["dispatch", "exec", full])
 
     def wait_for_event(self, event_types: list[str] | None = None, timeout_ms: int = 5000) -> dict | None:
         sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
