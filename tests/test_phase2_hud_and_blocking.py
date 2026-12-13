@@ -114,12 +114,15 @@ def test_notify_user_updates_hud_banner(tmp_path: Path) -> None:
         srv._agy_cleanup()  # type: ignore[attr-defined]
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
 def test_hud_qml_v02_security_and_features() -> None:
-    qml = Path("/home/edgseu/Projects/agy-desktop-use/omarchy-plugin/edgseu.agy-desktop-status/BarWidget.qml").read_text(
+    qml = (REPO_ROOT / "omarchy-plugin" / "edgseu.agy-desktop-status" / "BarWidget.qml").read_text(
         encoding="utf-8"
     )
-    # Zero hardcoded repo paths
-    assert "/home/edgseu/Projects" not in qml
+    # Zero hardcoded home/repo paths
+    assert "/home/" not in qml
     # Safe image path confinement & argv process invocation
     assert "function safeImageUrl(" in qml
     assert "function runCtl(" in qml
@@ -132,7 +135,7 @@ def test_hud_qml_v02_security_and_features() -> None:
 
 
 def test_ui_bundle_has_v02_controls() -> None:
-    html = Path("/home/edgseu/Projects/agy-desktop-use/src/ui/dist/index.html").read_text(encoding="utf-8")
+    html = (REPO_ROOT / "src" / "ui" / "dist" / "index.html").read_text(encoding="utf-8")
     assert "trust_app" in html
     assert "read_clipboard_level" in html
     assert "visibilityState" in html

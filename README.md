@@ -1,88 +1,172 @@
-# `agy-desktop-use` — Antigravity OS & GUI Computer-Use Plugin (v0.2)
+# Desktop Operator Plugin for Antigravity on Omarchy (`agy-desktop-use`)
 
-> **Status:** v0.2 Implemented & Verified (Stages 0–4 + Unified Control Plane, Omarchy HUD, Blocking Approvals & Token-Lean Perception).  
-> **Target Host:** Omarchy (Arch Linux) · Hyprland · Quickshell (`omarchy-shell`) · Antigravity Desktop & CLI (MCP + MCP Apps).
+A local, zero-idle-daemon **Desktop Operator plugin** for **Google Antigravity** (Desktop App & CLI) tailored for **Omarchy** (Arch Linux + Hyprland + Quickshell).
 
-`agy-desktop-use` is a local **Antigravity plugin** (Stdio MCP Server + MCP App UI + Omarchy Bar HUD + Skill + `desktop-operator` Subagent) that lets Gemini see, understand, and operate desktop GUI applications **on demand**, with **zero idle background daemons**, **token-lean perception**, and **hard, model-tamper-proof safety rails**.
-
----
-
-## 1. Core Capabilities (v0.2)
-
-| Requirement | How `agy-desktop-use` v0.2 Satisfies It |
-| :--- | :--- |
-| **1. Zero Idle Daemons** | Nothing runs persistently when idle. The Stdio MCP server is managed by Antigravity, the Omarchy bar pill is hidden (`visible: false`, zero timers/processes) when idle, event watchers subscribe on demand, and Headless Sway auto-reaps after idle timeout (`10m` default). |
-| **2. Configure → Minimize → Omarchy HUD** | Configure in Antigravity Desktop (or CLI) and minimize it. Native Omarchy notifications + the **Omarchy Quickshell Bar HUD** handle Level 1 **in-tool blocking approvals** (60s timeout + crosshair crop + `Approve` / `Trust App (L2)` / `Deny`), Freedom Level `0–3`, Watch/Background mode, Level 2 window scoping, live Background preview, 1-click **Take Over**, and **EMERGENCY STOP**. |
-| **3. Watch Mode & Background Mode** | **Watch Mode** drives live Hyprland (`grim -T`, AT-SPI2, `wl-vptr`, `wtype`). **Background Mode** spawns an isolated `WLR_BACKENDS=headless sway` compositor with its own `WAYLAND_DISPLAY`, seat, and clipboard — plus optional zero-idle-overhead 1-click **Take Over** via on-demand `wayvnc` on a private Unix socket. |
-| **4. Token & Cycle Optimization** | Window-scoped AT-SPI2 w/ `states` & `value`, ~70% smaller compact element format, `diff_only` / inline `verify="semantic"`, `execute_steps` multi-step batching (1 turn + 1 approval), perceptual dhash no-change short-circuit, and zero-token `wait_for_ui` / `wait_for_event` / `wait_for_visual_change`. |
-| **5. Tamper-Proof Safety (IDE + CLI)** | Single canonical control plane (`~/.local/share/agy-desktop-use/` + `$XDG_RUNTIME_DIR/agy-desktop-use/`). `app_*` mutation tools are hidden via `visibility: ["app"]` in Antigravity Desktop and **not registered at all** in Antigravity CLI. Action-bound approvals, focus-lock, clipboard privacy gate (Level 1 default), and non-overridable `sudo`/root & file-deletion hard blocks. |
+Give Gemini eyes and hands across your Linux desktop GUI apps — native GTK/Qt, Electron/Chromium, Firefox/Zen, terminals, and your real logged-in browser — with **in-chat & Omarchy top-bar HUD controls**, **token-lean semantic perception**, **isolated Background Mode**, and **model-tamper-proof safety rails**.
 
 ---
 
-## 2. Human Control CLI (`agy-desktop`)
+## Daily Userflow (Built for Antigravity Desktop + Omarchy)
 
-Symlinked into `~/.local/bin/agy-desktop` (used by the Omarchy HUD, Hyprland `Super+Shift+Escape` keybind, and terminal users):
+1. **Configure & prompt in Antigravity Desktop:** Open the inline/side-pane **Desktop Control** panel (or use the Omarchy top-bar HUD), choose your Freedom Level (`0–3`) and Mode (`Watch Live` or `Background Sway`), and tell Gemini what to accomplish.
+2. **Minimize Antigravity & switch workspace:** Watch the target app directly in Watch Mode, or switch to another workspace while Background Mode runs undisturbed in an isolated Headless Sway compositor.
+3. **Stay in control from the Omarchy HUD:**
+   - When idle, the top-bar widget is **completely hidden** (0 timers, 0 background processes).
+   - While active, a compact themed pill appears (`L1`, `L2`, `BG`, `APPROVE`, `STOP`).
+   - Level 1 actions **block in-tool (60s)**, fire a native Omarchy notification, and pulse `APPROVE` — click the bar pill to see the target crosshair preview and click **Approve**, **Trust `<app>` (L2)**, or **Deny** without ever switching back to Antigravity.
+   - Hit **`Super + Shift + Escape`** or right-click the bar pill at any instant for hardware-fast **EMERGENCY STOP**.
+
+---
+
+## Key Features (v0.2)
+
+- **Zero Idle Daemons:** Stdio MCP server is spawned on demand by Antigravity, the Omarchy bar HUD stays hidden with zero timers when idle, IPC event watchers connect only during `wait_for_event`, and Headless Sway auto-reaps after 10 minutes of inactivity.
+- **Dual Display Modes:**
+  - **Watch Mode (Hyprland `0.57+` Lua `hl.dsp.*`):** Operates on your live desktop using `grim -T`, AT-SPI2, pure-Wayland `wl-vptr` (no root, no `/dev/uinput`, no `ydotoold`), `wtype`, and clipboard-preserving paste.
+  - **Background Mode (Headless Sway):** Spawns an isolated `WLR_BACKENDS=headless sway` with its own `WAYLAND_DISPLAY`, seat, and clipboard — zero cursor/focus stealing — plus on-demand HUD live preview and optional 1-click **Take Over** via private-socket `wayvnc`.
+- **Token & Cycle Optimization:**
+  - Window-scoped AT-SPI2 across GTK, Qt, Firefox/Zen, and Chromium/Electron with live D-Bus activation, `states`/`value` extraction, and container-noise filtering (~70% smaller compact wire format).
+  - `execute_steps` batches 2–8 deterministic steps into **1 LLM turn & 1 Level 1 approval** with compact semantic diff verification (`~30 tokens` vs. full screenshots).
+  - Perceptual `dhash` no-change short-circuit on `capture_window`, zoomed `region` crops, `capture_screen` for popups/menus, and zero-token `wait_for_ui` / `wait_for_event` / `wait_for_visual_change`.
+  - Isolated `desktop-operator` subagent keeps intermediate captures out of your main chat context.
+- **Hard Safety Rails (All Levels `0–3`):**
+  - Single canonical control plane (`~/.local/share/agy-desktop-use/` + `$XDG_RUNTIME_DIR/agy-desktop-use/`).
+  - `app_*` policy-mutation tools are hidden via `visibility: ["app"]` in Antigravity Desktop and **not registered at all** in Antigravity CLI.
+  - Action-bound approval hashes, focus-lock before every input step, Level 1 clipboard-read privacy default, and non-overridable blocks on `polkit`/`sudo`/root, file deletion in terminals & file managers, password managers, and `hyprlock`.
+
+---
+
+## Quick Start on Stock Omarchy
+
+### 1. Install Required System Packages
+
+Most of these ship with Omarchy; install any missing ones with:
 
 ```bash
-agy-desktop status                 # Live policy, stop state, pending approval, windows
-agy-desktop level <0|1|2|3>        # Set Freedom Level (0=Observe, 1=Approve, 2=Scoped, 3=Auto)
+sudo pacman -S --needed \
+  base-devel wayland wayland-protocols libxkbcommon \
+  grim wtype wl-clipboard sway tesseract tesseract-data-eng \
+  python-gobject at-spi2-core libnotify uv nodejs npm
+```
+
+Optional (for 1-click Background Mode **Take Over / Peek Window** with zero idle overhead):
+
+```bash
+sudo pacman -S --needed wayvnc tigervnc
+```
+
+### 2. Clone & Run the Installer
+
+```bash
+git clone <your-repo-url> ~/Projects/agy-desktop-use
+cd ~/Projects/agy-desktop-use
+./install.sh
+```
+
+`install.sh` is idempotent, never invokes `sudo`, and sets up everything automatically:
+1. Compiles `bin/wl-vptr` (C99 pure Wayland virtual pointer).
+2. Creates `src/mcp_server/.venv` with `--system-site-packages` (required for `gi.Atspi`) and syncs Python dependencies via `uv`.
+3. Builds the single-file Antigravity MCP App bundle (`src/ui/dist/index.html`).
+4. Symlinks `agy-desktop`, `agy-desktop-mcp`, `agy-desktop-stop`, and `agy-desktop-resume` into `~/.local/bin/`.
+5. Links `plugin/` to `~/.gemini/config/plugins/desktop-use`.
+6. Installs & validates the Omarchy bar HUD (`~/.config/omarchy/plugins/edgseu.agy-desktop-status`) and adds it to the right bar section.
+7. Installs `~/.config/uwsm/env.d/70-accessibility`, enables `gsettings` + live D-Bus AT-SPI2, and adds the `Super + Shift + Escape` kill switch to `~/.config/hypr/bindings.lua`.
+
+### 3. Activate
+
+```bash
+# Reload Omarchy Quickshell bar so the v2.0 HUD loads
+omarchy-restart-shell
+```
+
+Then:
+- **Restart Antigravity Desktop** (and CLI if open) to discover the `desktop-use` plugin.
+- **Log out & back in once** so Chromium/Electron apps (Brave, VSCodium, etc.) inherit `~/.config/uwsm/env.d/70-accessibility`. *(GTK, Qt, and Firefox/Zen work immediately without logging out.)*
+
+For a complete file-by-file breakdown of every config change on stock Omarchy (including manual installation and troubleshooting), see **[docs/STOCK_OMARCHY_SETUP.md](./docs/STOCK_OMARCHY_SETUP.md)**.
+
+---
+
+## Human Control CLI (`agy-desktop`)
+
+Used by the Omarchy HUD, Hyprland keybindings, and terminal users:
+
+```bash
+agy-desktop status                  # Live policy, stop state, pending approval, open windows
+agy-desktop level <0|1|2|3>         # 0=Observe, 1=Approve, 2=Scoped Auto, 3=Full Auto
 agy-desktop mode <watch|background>
-agy-desktop approve [id]           # Approve pending Level 1 action (wakes blocked tool immediately)
-agy-desktop trust-app [id]         # Approve & promote target app to Level 2 scope
-agy-desktop deny [id]              # Deny pending Level 1 action
-agy-desktop preview                # Generate fresh live Background Sway / latest thumbnail
-agy-desktop takeover               # 1-click on-demand Take Over window (requires wayvnc + tigervnc)
-agy-desktop stop                   # Instant EMERGENCY STOP across IDE & CLI
-agy-desktop resume                 # Clear STOP & takeover hold
+agy-desktop model <inherit|flash|pro>
+agy-desktop clipboard-level <0|1>   # 1=Prompt before read_clipboard (default), 0=Instant
+agy-desktop approve [id]            # Approve pending Level 1 step (wakes blocked tool instantly)
+agy-desktop trust-app [id]          # Approve & promote target window/app to Level 2 scope
+agy-desktop deny [id]               # Deny pending Level 1 step
+agy-desktop preview                 # Capture live Background Sway (or latest) preview thumbnail
+agy-desktop takeover                # Open on-demand Take Over viewer for Background Sway
+agy-desktop stop                    # Instant EMERGENCY STOP across IDE & CLI
+agy-desktop resume                  # Clear STOP & Take Over hold
 ```
 
 ---
 
-## 3. Repository Layout
+## MCP Tool Catalog
+
+| Category | Tools |
+| :--- | :--- |
+| **Control & Status (Level 0)** | `desktop_control_panel`, `get_policy_summary`, `notify_user` |
+| **Perception & Waiting (Level 0)** | `list_windows`, `inspect_ui`, `capture_window`, `capture_screen`, `wait_for_ui`, `wait_for_event`, `wait_for_visual_change` |
+| **Clipboard (Level 1 default)** | `read_clipboard` |
+| **Session Lifecycle (Level 1+ / L2 Auto)** | `start_background_session`, `stop_background_session` |
+| **Actions (Policy-Gated)** | `execute_steps`, `ui_do_action`, `click`, `drag`, `scroll`, `type_text`, `press_keys`, `focus_window`, `launch_app` |
+| **Human-Only App Tools (Desktop IDE only)** | `app_get_state`, `app_set_policy`, `app_resolve_approval`, `app_emergency_stop`, `app_resume`, `app_stop_background`, `app_get_preview` |
+
+---
+
+## Repository Layout
 
 ```text
-~/Projects/agy-desktop-use/
-├── README.md                        # Overview & v0.2 reference
-├── ARCHITECTURE.md                  # Dual-mode backends, wl-vptr, perception, subagent design
-├── SECURITY_AND_UX.md               # MCP App UI, Omarchy HUD, 4-tier policy, hard blocks
-├── IMPLEMENTATION_PLAN.md           # Tool catalog & phased milestones
+agy-desktop-use/
+├── README.md                                 # Overview & quick start
+├── LICENSE                                   # MIT License
+├── install.sh / uninstall.sh                 # Idempotent stock Omarchy installer & uninstaller
+├── config/
+│   ├── uwsm/70-accessibility                 # Multi-toolkit AT-SPI2 UWSM env template
+│   └── hypr/bindings.snippet.lua             # Hyprland Super+Shift+Escape kill-switch snippet
+├── docs/
+│   ├── STOCK_OMARCHY_SETUP.md                # Full stock Omarchy setup & config reference
+│   ├── ARCHITECTURE.md                       # v0.2 backends, wl-vptr, perception & subagent design
+│   └── SECURITY_AND_UX.md                    # Policy tiers, HUD, blocking approvals & hard blocks
 ├── bin/
-│   ├── agy-desktop                  # Unified human control CLI (symlinked to ~/.local/bin/)
-│   ├── agy-desktop-mcp              # Stdio MCP launcher (symlinked to ~/.local/bin/)
-│   ├── agy-desktop-stop             # Global emergency stop (Hyprland Super+Shift+Escape)
-│   ├── agy-desktop-resume           # Global resume
-│   └── wl-vptr                      # Compiled C99 pure Wayland virtual pointer binary
+│   ├── agy-desktop                           # Human control CLI
+│   ├── agy-desktop-mcp                       # Stdio MCP launcher
+│   ├── agy-desktop-stop / agy-desktop-resume # Emergency stop & resume shims
+│   └── wl-vptr                               # Built C99 pure-Wayland virtual pointer (gitignored)
 ├── protocols/
-│   └── wlr-virtual-pointer-unstable-v1.xml
+│   └── wlr-virtual-pointer-unstable-v1.xml   # Vendored wlroots virtual pointer protocol
 ├── src/
-│   ├── wl_vptr/                     # Pure Wayland virtual pointer C99 helper (w/ discrete scroll)
-│   ├── mcp_server/agy_desktop_use/  # FastMCP server, unified control plane, policy, perception, backends
-│   └── ui/                          # Antigravity MCP App (@modelcontextprotocol/ext-apps, single-file HTML)
+│   ├── wl_vptr/                              # C99 wl-vptr source & Makefile
+│   ├── mcp_server/                           # Python FastMCP server, control plane, perception & backends
+│   └── ui/                                   # Antigravity MCP App UI (Vite single-file HTML)
 ├── omarchy-plugin/
-│   └── edgseu.agy-desktop-status/   # Omarchy Quickshell Bar HUD (installed to ~/.config/omarchy/plugins/)
-├── plugin/                          # Symlinked to ~/.gemini/config/plugins/desktop-use/
-│   ├── plugin.json
-│   ├── mcp_config.json
-│   ├── skills/desktop-use/SKILL.md
-│   └── agents/desktop-operator.md
-└── tests/                           # Hermetic pytest suite (policy, HUD, blocking approvals, perception, coords)
+│   └── edgseu.agy-desktop-status/            # Omarchy Quickshell top-bar HUD plugin
+├── plugin/                                   # Antigravity plugin bundle (mcp_config, skill, subagent)
+└── tests/                                    # Hermetic pytest suite (33 tests)
 ```
 
 ---
 
-## 4. Running Tests & Validation
+## Development & Testing
 
 ```bash
-# Unit & integration tests (hermetic — never touches live desktop state)
+# Run full hermetic test suite (never touches live desktop state or sends notifications)
 uv run --project src/mcp_server pytest -v
 
 # Rebuild C99 virtual pointer helper
-make -C src/wl_vptr
+make -C src/wl_vptr clean && make -C src/wl_vptr
 
-# Rebuild MCP App single-file bundle
+# Rebuild Antigravity MCP App single-file bundle
 (cd src/ui && pnpm build)
 
-# Validate & preview Omarchy HUD widget
+# Validate & preview Omarchy HUD widget without touching the running bar
 omarchy plugin validate ~/.config/omarchy/plugins/edgseu.agy-desktop-status
 omarchy agent look plugin ~/.config/omarchy/plugins/edgseu.agy-desktop-status --set previewVisible=true --set hasPending=true
 ```

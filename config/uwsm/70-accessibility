@@ -1,0 +1,8 @@
+# Enable full AT-SPI2 accessibility trees across all Linux GUI toolkits
+# Chromium / Electron (Brave, VSCodium, Antigravity, Discord, etc.)
+export ACCESSIBILITY_ENABLED=1
+# Firefox / Zen / Gecko & GTK apps
+export GNOME_ACCESSIBILITY=1
+# Qt5 / Qt6 / QML apps (Omarchy native apps, Folio, EasyEffects, etc.)
+export QT_ACCESSIBILITY=1
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1

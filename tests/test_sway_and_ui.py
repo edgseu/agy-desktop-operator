@@ -6,8 +6,11 @@ from agy_desktop_use.policy import PolicyGate, global_stop_file
 from agy_desktop_use.server import APP_URI, create_server
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
 def test_ui_bundle_exists_and_under_1mb() -> None:
-    html = Path("/home/edgseu/Projects/agy-desktop-use/src/ui/dist/index.html")
+    html = REPO_ROOT / "src" / "ui" / "dist" / "index.html"
     assert html.exists()
     content = html.read_text(encoding="utf-8")
     assert len(content.encode("utf-8")) < 1_048_576
