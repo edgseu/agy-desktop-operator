@@ -1,0 +1,26 @@
+[project]
+name = "agy-desktop-use"
+version = "0.1.0"
+description = "Antigravity OS & GUI Computer-Use MCP Server"
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=2.0.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agy_desktop_use*"]
+
+[tool.pytest.ini_options]
+testpaths = ["../../tests"]
+pythonpath = ["."]

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "desktop-use": {
+      "command": "/home/edgseu/Projects/agy-desktop-use/bin/agy-desktop-mcp",
+      "args": ["--data-dir=${PLUGIN_DATA}"]
+    }
+  }
+}

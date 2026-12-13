@@ -1,0 +1,113 @@
+"""Wayland keyboard and clipboard driver (wtype + wl-copy + hyprctl sendshortcut)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+
+MODIFIER_MAP = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "shift": "shift",
+    "super": "logo",
+    "meta": "logo",
+    "win": "logo",
+    "logo": "logo",
+}
+
+KEY_ALIASES = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "space": "space",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "pagedown": "Next",
+}
+
+
+class KeyboardDriver:
+    def _env(self, wayland_display: str | None = None) -> dict[str, str]:
+        env = os.environ.copy()
+        if wayland_display:
+            env["WAYLAND_DISPLAY"] = wayland_display
+        return env
+
+    def read_clipboard(self, wayland_display: str | None = None) -> str:
+        res = subprocess.run(
+            ["wl-paste", "--no-newline"],
+            env=self._env(wayland_display),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return ""
+        return res.stdout
+
+    def write_clipboard(self, text: str, wayland_display: str | None = None) -> None:
+        res = subprocess.run(
+            ["wl-copy"],
+            input=text,
+            env=self._env(wayland_display),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"wl-copy failed: {res.stderr.strip()}")
+
+    def type_text(
+        self,
+        text: str,
+        use_clipboard: bool = False,
+        is_terminal: bool = False,
+        wayland_display: str | None = None,
+    ) -> None:
+        env = self._env(wayland_display)
+        if use_clipboard or "\n" in text or not text.isascii():
+            self.write_clipboard(text, wayland_display=wayland_display)
+            if is_terminal:
+                self.press_keys(["Ctrl", "Shift", "v"], wayland_display=wayland_display)
+            else:
+                self.press_keys(["Ctrl", "v"], wayland_display=wayland_display)
+            return
+
+        res = subprocess.run(["wtype", "--", text], env=env, capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            raise RuntimeError(f"wtype failed: {res.stderr.strip()}")
+
+    def press_keys(self, keys: list[str], wayland_display: str | None = None) -> None:
+        if not keys:
+            return
+        mods: list[str] = []
+        regular: list[str] = []
+        for k in keys:
+            low = k.strip().lower()
+            if low in MODIFIER_MAP:
+                mods.append(MODIFIER_MAP[low])
+            else:
+                regular.append(KEY_ALIASES.get(low, k.strip()))
+
+        args: list[str] = ["wtype"]
+        for m in mods:
+            args.extend(["-M", m])
+        for rk in regular:
+            args.extend(["-k", rk])
+        for m in reversed(mods):
+            args.extend(["-m", m])
+
+        res = subprocess.run(args, env=self._env(wayland_display), capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            raise RuntimeError(f"wtype press_keys failed: {res.stderr.strip()}")

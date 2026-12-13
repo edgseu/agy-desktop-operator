@@ -1,0 +1,16 @@
+# Build & environment artifacts
+bin/wl-vptr
+src/wl_vptr/build/
+src/mcp_server/.venv/
+src/ui/node_modules/
+src/ui/dist/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Misc
+*.bak.*
+.DS_Store

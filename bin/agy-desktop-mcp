@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="/home/edgseu/Projects/agy-desktop-use"
+export PYTHONPATH="${ROOT}/src/mcp_server"
+export AGY_WL_VPTR_BIN="${ROOT}/bin/wl-vptr"
+export AGY_DESKTOP_APP_HTML="${ROOT}/src/ui/dist/index.html"
+exec "${ROOT}/src/mcp_server/.venv/bin/python" -m agy_desktop_use.server "$@"

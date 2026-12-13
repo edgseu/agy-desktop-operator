@@ -1,0 +1,15 @@
+{
+  "title": "Desktop Use Agent",
+  "tooltip.idle": "Desktop Use: Level %1 (%2) — Left-click details, Right-click STOP",
+  "tooltip.stopped": "Desktop Use: EMERGENCY STOP active — Click to manage",
+  "tooltip.pending": "Desktop Use: Waiting for Level 1 approval",
+  "level.0": "Level 0: Observe",
+  "level.1": "Level 1: Approve Steps",
+  "level.2": "Level 2: Scoped Auto",
+  "level.3": "Level 3: Full Auto",
+  "mode.watch": "Mode: Watch Live (Hyprland)",
+  "mode.background": "Mode: Background (Headless Sway)",
+  "action.stop": "EMERGENCY STOP",
+  "action.resume": "Resume Agent",
+  "hint.right_click": "Right-click bar icon anytime to trigger Emergency Stop"
+}

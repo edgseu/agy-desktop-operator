@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$HOME/.local/share/agy-desktop-use"
+rm -f "$DIR/STOP"
+
+python3 - <<'PY' 2>/dev/null || true
+import json, pathlib
+p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
+if p.exists():
+    d = json.loads(p.read_text())
+    d["stopped"] = False
+    p.write_text(json.dumps(d))
+PY

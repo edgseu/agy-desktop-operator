@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$HOME/.local/share/agy-desktop-use"
+mkdir -p "$DIR"
+touch "$DIR/STOP"
+
+python3 - <<'PY' 2>/dev/null || true
+import json, pathlib
+p = pathlib.Path.home() / ".local/share/agy-desktop-use/status.json"
+d = json.loads(p.read_text()) if p.exists() else {"freedom_level": 0, "mode": "watch", "has_pending_approval": False}
+d["stopped"] = True
+p.write_text(json.dumps(d))
+PY
+
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send -u critical "Desktop Use" "EMERGENCY STOP activated — agent input blocked" || true
+fi

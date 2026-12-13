@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "edgseu.agy-desktop-status",
+  "name": "Desktop Use Status",
+  "version": "1.0.0",
+  "author": "edgseu",
+  "description": "Shows Antigravity desktop-use agent freedom level, stop state, and quick emergency stop",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Desktop Use Status",
+    "description": "Shows Antigravity desktop-use agent freedom level, stop state, and quick emergency stop",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
