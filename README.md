@@ -58,7 +58,7 @@ sudo pacman -S --needed wayvnc tigervnc
 ### 2. Clone & Run the Installer
 
 ```bash
-git clone <your-repo-url> ~/Projects/agy-desktop-use
+git clone https://github.com/edgseu/agy-desktop-use.git ~/Projects/agy-desktop-use
 cd ~/Projects/agy-desktop-use
 ./install.sh
 ```

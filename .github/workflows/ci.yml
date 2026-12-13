@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Shell syntax check
+        run: |
+          bash -n install.sh uninstall.sh bin/agy-desktop bin/agy-desktop-mcp bin/agy-desktop-stop bin/agy-desktop-resume
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build MCP App UI bundle
+        working-directory: src/ui
+        run: |
+          npm install
+          npm run build
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run Python test suite
+        run: |
+          uv sync --project src/mcp_server --extra dev
+          uv run --project src/mcp_server pytest -v
