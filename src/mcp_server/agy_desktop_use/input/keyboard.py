@@ -8,13 +8,32 @@ import time
 
 MODIFIER_MAP = {
     "ctrl": "ctrl",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
     "control": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
     "alt": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
     "shift": "shift",
+    "shift_l": "shift",
+    "shift_r": "shift",
     "super": "logo",
+    "super_l": "logo",
+    "super_r": "logo",
     "meta": "logo",
+    "meta_l": "logo",
+    "meta_r": "logo",
     "win": "logo",
     "logo": "logo",
+}
+
+HYPR_MODIFIER_MAP = {
+    "ctrl": "CTRL",
+    "alt": "ALT",
+    "shift": "SHIFT",
+    "logo": "SUPER",
 }
 
 KEY_ALIASES = {

@@ -16,12 +16,38 @@ from PIL import Image, ImageChops
 from ..models import MonitorInfo, WindowInfo
 
 
+def _lua_quote(value: str) -> str:
+    """Escape a Python string into a safe Lua double-quoted string literal."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\0", "")
+    )
+    return f'"{escaped}"'
+
+
 class HyprlandBackend:
     def _hyprctl(self, args: list[str]) -> str:
         res = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=5)
-        if res.returncode != 0:
-            raise RuntimeError(f"hyprctl {' '.join(args)} failed: {res.stderr.strip()}")
+        out = res.stdout.strip()
+        err = res.stderr.strip()
+        if res.returncode != 0 or out.lower().startswith("error:"):
+            detail = err or out or f"exit code {res.returncode}"
+            raise RuntimeError(f"hyprctl {' '.join(args)} failed: {detail}")
         return res.stdout
+
+    def _dispatch(self, lua_expr: str, legacy_args: list[str]) -> str:
+        """Issue a Hyprland dispatcher using Lua hl.dsp.* (Hyprland >= 0.57), falling back to legacy syntax."""
+        try:
+            return self._hyprctl(["dispatch", lua_expr])
+        except RuntimeError as lua_err:
+            # Older non-Lua Hyprland rejects `hl.dsp.*` as an invalid dispatcher; fall back cleanly.
+            msg = str(lua_err).lower()
+            if "invalid dispatcher" in msg or "unknown dispatcher" in msg:
+                return self._hyprctl(["dispatch", *legacy_args])
+            raise
 
     def list_monitors(self) -> list[MonitorInfo]:
         raw = json.loads(self._hyprctl(["monitors", "-j"]))
@@ -93,14 +119,25 @@ class HyprlandBackend:
         return out
 
     def focus_window(self, address: str) -> None:
-        self._hyprctl(["dispatch", "focuswindow", f"address:{address}"])
+        target = address if address.startswith("address:") else f"address:{address}"
+        self._dispatch(
+            f"hl.dsp.focus({{ window = {_lua_quote(target)} }})",
+            ["focuswindow", target],
+        )
 
     def send_shortcut(self, mods: str, key: str, address: str) -> None:
-        self._hyprctl(["dispatch", "sendshortcut", f"{mods},{key},address:{address}"])
+        target = address if address.startswith("address:") else f"address:{address}"
+        self._dispatch(
+            f"hl.dsp.send_shortcut({{ mods = {_lua_quote(mods)}, key = {_lua_quote(key)}, window = {_lua_quote(target)} }})",
+            ["sendshortcut", f"{mods},{key},{target}"],
+        )
 
     def launch_app(self, command: str, args: list[str] | None = None) -> None:
         full = shlex.join([command, *args]) if args else command
-        self._hyprctl(["dispatch", "exec", full])
+        self._dispatch(
+            f"hl.dsp.exec_cmd({_lua_quote(full)})",
+            ["exec", full],
+        )
 
     def wait_for_event(self, event_types: list[str] | None = None, timeout_ms: int = 5000) -> dict | None:
         sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")

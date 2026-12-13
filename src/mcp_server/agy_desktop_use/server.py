@@ -20,7 +20,7 @@ from .backends.hyprland import HyprlandBackend
 from .backends.sway_headless import SwayHeadlessBackend
 from .control import ControlPlaneServer
 from .input.coordinates import logical_to_virtual_pointer, norm_to_window_logical
-from .input.keyboard import KEY_ALIASES, KeyboardDriver
+from .input.keyboard import HYPR_MODIFIER_MAP, KEY_ALIASES, MODIFIER_MAP, KeyboardDriver
 from .input.pointer import PointerDriver
 from .models import PolicyDecision, UIElement, WindowInfo
 from .notify import notify_approval_needed, notify_emergency_stop, notify_user_event
@@ -971,9 +971,12 @@ def create_server(
             return decision.model_dump()
         _mark_active("press_keys")
         if unfocused and _active_mode(mode) == "watch" and hasattr(bk, "send_shortcut"):
-            mod_names = {"ctrl", "control", "alt", "shift", "super", "meta", "win", "logo"}
-            mods = " ".join(k.upper() for k in keys if k.strip().lower() in mod_names)
-            raw_key = next((k for k in reversed(keys) if k.strip().lower() not in mod_names), "")
+            mods = " ".join(
+                HYPR_MODIFIER_MAP[MODIFIER_MAP[k.strip().lower()]]
+                for k in keys
+                if k.strip().lower() in MODIFIER_MAP
+            )
+            raw_key = next((k for k in reversed(keys) if k.strip().lower() not in MODIFIER_MAP), "")
             key = KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip())
             bk.send_shortcut(mods, key, win.address)
             out: dict[str, Any] = {"ok": True, "unfocused": True}
