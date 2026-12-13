@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "id": "edgseu.agy-desktop-status",
   "name": "Desktop Operator",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "author": "edgseu",
-  "description": "Shows Desktop Operator status only while active, with quick emergency stop",
+  "description": "On-demand Desktop Operator HUD for approvals, freedom levels, background preview/takeover, and emergency stop",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {
     "displayName": "Desktop Operator",
-    "description": "Shows Desktop Operator status only while active, with quick emergency stop",
+    "description": "Shows Desktop Operator HUD only while active, with 1-click approvals, policy controls, and emergency stop",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"

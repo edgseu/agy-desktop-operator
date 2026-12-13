@@ -22,16 +22,20 @@ interface AuditItem {
 interface PendingApproval {
   approval_id: string;
   action: string;
+  window_id?: string;
   window_class: string;
   summary: string;
+  steps?: string[];
 }
 
 interface ControlState {
   freedom_level: number;
   mode: "watch" | "background";
   subagent_model: "inherit" | "flash" | "pro";
+  read_clipboard_level?: number;
   scoped_windows: string[];
   stopped: boolean;
+  human_takeover?: boolean;
   pending_approval: PendingApproval | null;
   approval_preview_uri?: string | null;
   background_session?: { running: boolean; wayland_display?: string; resolution?: string };
@@ -39,19 +43,23 @@ interface ControlState {
   audit_entries?: AuditItem[];
 }
 
-const app = new App({ name: "Desktop Control", version: "0.1.0" }, {});
+const app = new App({ name: "Desktop Control", version: "0.2.0" }, {});
 let state: ControlState = {
   freedom_level: 1,
   mode: "watch",
   subagent_model: "inherit",
+  read_clipboard_level: 1,
   scoped_windows: [],
   stopped: false,
+  human_takeover: false,
   pending_approval: null,
   windows: [],
   audit_entries: [],
 };
 let previewUri: string | null = null;
 let autoPreviewTimer: number | null = null;
+let syncTimer: number | null = null;
+let syncing = false;
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
@@ -67,15 +75,27 @@ async function callAppTool(name: string, args: Record<string, unknown> = {}) {
 }
 
 async function refreshState() {
-  const next = await callAppTool("app_get_state");
-  state = { ...state, ...(next as Partial<ControlState>) };
-  render();
+  if (syncing) return;
+  syncing = true;
+  try {
+    const next = await callAppTool("app_get_state");
+    state = { ...state, ...(next as Partial<ControlState>) };
+    render();
+  } catch {
+    // Host may have closed or disabled app_* tools.
+  } finally {
+    syncing = false;
+  }
 }
 
 async function refreshPreview() {
-  const res = await callAppTool("app_get_preview");
-  previewUri = (res.data_uri as string | null) ?? null;
-  render();
+  try {
+    const res = await callAppTool("app_get_preview");
+    previewUri = (res.data_uri as string | null) ?? null;
+    render();
+  } catch {
+    // Ignore transient preview errors.
+  }
 }
 
 function render() {
@@ -92,13 +112,14 @@ function render() {
   const bg = state.background_session;
   const wins = state.windows || [];
   const audits = state.audit_entries || [];
+  const clipLevel = state.read_clipboard_level ?? 1;
 
   root.innerHTML = `
     <div class="card header">
       <div class="title">
         <span>Desktop Control</span>
         <span class="badge ${state.stopped ? "badge-stopped" : "badge-active"}">
-          ${state.stopped ? "STOPPED" : "ACTIVE"}
+          ${state.stopped ? "STOPPED" : state.human_takeover ? "TAKEOVER" : "ACTIVE"}
         </span>
       </div>
       <div class="row-actions">
@@ -114,8 +135,15 @@ function render() {
     ${
       state.pending_approval
         ? `<div class="card approval-card">
-            <div class="label">Pending Approval (Level 1)</div>
+            <div class="label">Pending Approval (Level 1 — Synced with Omarchy HUD)</div>
             <div style="margin:6px 0;font-weight:600;">${esc(state.pending_approval.summary)}</div>
+            ${
+              state.pending_approval.steps && state.pending_approval.steps.length > 0
+                ? `<ol style="margin:4px 0 8px 18px;padding:0;font-size:12px;">${state.pending_approval.steps
+                    .map((s) => `<li>${esc(s)}</li>`)
+                    .join("")}</ol>`
+                : ""
+            }
             ${
               state.approval_preview_uri
                 ? `<img class="preview-img" style="max-height:180px;object-fit:contain;margin-bottom:8px;" src="${state.approval_preview_uri}" alt="Approval target" />`
@@ -123,6 +151,11 @@ function render() {
             }
             <div class="row-actions">
               <button class="btn btn-resume" id="btn-approve">Approve</button>
+              ${
+                state.pending_approval.window_class
+                  ? `<button class="btn btn-primary" id="btn-trust-app">Trust ${esc(state.pending_approval.window_class)} (L2)</button>`
+                  : ""
+              }
               <button class="btn btn-stop" id="btn-deny">Deny</button>
             </div>
           </div>`
@@ -165,6 +198,14 @@ function render() {
       </div>
     </div>
 
+    <div class="card">
+      <div class="label">Clipboard Read Privacy</div>
+      <div class="seg seg-2">
+        <button data-clip="1" class="${clipLevel === 1 ? "active" : ""}">Level 1 (Ask First)</button>
+        <button data-clip="0" class="${clipLevel === 0 ? "active" : ""}">Level 0 (Instant)</button>
+      </div>
+    </div>
+
     ${
       state.freedom_level === 2
         ? `<div class="card">
@@ -175,9 +216,11 @@ function render() {
                   ? `<div style="opacity:0.7;">No windows detected</div>`
                   : wins
                       .map((w) => {
-                        const checked = state.scoped_windows.includes(w.window_class) || state.scoped_windows.includes(w.stable_id);
+                        const checked =
+                          state.scoped_windows.includes(w.stable_id) ||
+                          state.scoped_windows.includes(w.window_class);
                         return `<label class="scope-item">
-                          <input type="checkbox" data-scope="${esc(w.window_class)}" ${checked ? "checked" : ""} />
+                          <input type="checkbox" data-scope="${esc(w.stable_id)}" ${checked ? "checked" : ""} />
                           <span><strong>${esc(w.window_class)}</strong> — ${esc(w.title.slice(0, 36))}</span>
                         </label>`;
                       })
@@ -201,7 +244,7 @@ function render() {
       ${
         previewUri
           ? `<img class="preview-img" src="${previewUri}" alt="Desktop preview" />`
-          : `<div style="margin-top:6px;opacity:0.65;">No capture yet. Click Refresh Preview after a capture.</div>`
+          : `<div style="margin-top:6px;opacity:0.65;">No capture yet. Click Refresh Preview (live frame in Background Mode).</div>`
       }
     </div>
 
@@ -243,6 +286,16 @@ function render() {
     await callAppTool("app_resolve_approval", {
       approval_id: state.pending_approval.approval_id,
       approved: true,
+      trust_app: false,
+    });
+    await refreshState();
+  });
+  document.getElementById("btn-trust-app")?.addEventListener("click", async () => {
+    if (!state.pending_approval) return;
+    await callAppTool("app_resolve_approval", {
+      approval_id: state.pending_approval.approval_id,
+      approved: true,
+      trust_app: true,
     });
     await refreshState();
   });
@@ -251,6 +304,7 @@ function render() {
     await callAppTool("app_resolve_approval", {
       approval_id: state.pending_approval.approval_id,
       approved: false,
+      trust_app: false,
     });
     await refreshState();
   });
@@ -261,7 +315,7 @@ function render() {
       autoPreviewTimer = null;
     } else {
       void refreshPreview();
-      autoPreviewTimer = window.setInterval(() => void refreshPreview(), 2000);
+      autoPreviewTimer = window.setInterval(() => void refreshPreview(), 2500);
     }
     render();
   });
@@ -284,6 +338,13 @@ function render() {
   root.querySelectorAll<HTMLButtonElement>("button[data-model]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await callAppTool("app_set_policy", { subagent_model: btn.dataset.model });
+      await refreshState();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("button[data-clip]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await callAppTool("app_set_policy", { read_clipboard_level: Number(btn.dataset.clip) });
       await refreshState();
     });
   });
@@ -321,6 +382,17 @@ async function init() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   await refreshState();
+  // Lightweight auto-sync ONLY while the panel is visible (keeps panel + Omarchy HUD in lockstep).
+  syncTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      void refreshState();
+    }
+  }, 2500);
 }
+
+window.addEventListener("beforeunload", () => {
+  if (syncTimer) window.clearInterval(syncTimer);
+  if (autoPreviewTimer) window.clearInterval(autoPreviewTimer);
+});
 
 void init();
