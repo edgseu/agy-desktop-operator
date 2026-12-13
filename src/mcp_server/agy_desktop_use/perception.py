@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import io
+import os
+import shutil
 import subprocess
 import time
 import uuid
@@ -32,13 +34,47 @@ INTERACTIVE_ROLES = {
     "spin button",
     "slider",
     "page tab",
+    "tab",
     "link",
     "list item",
     "tree item",
     "switch",
+    "search box",
+    "autocomplete",
+    "option",
 }
 
-TEXT_VALUE_ROLES = {"text", "entry", "spin button", "combo box"}
+PASSIVE_CONTAINER_ROLES = {
+    "frame",
+    "window",
+    "panel",
+    "filler",
+    "section",
+    "grouping",
+    "paragraph",
+    "separator",
+    "document web",
+    "scroll pane",
+    "viewport",
+    "tool bar",
+    "status bar",
+    "menu bar",
+    "page tab list",
+    "list",
+    "tree",
+    "table",
+    "form",
+    "landmark",
+    "heading",
+    "label",
+    "static",
+    "image",
+    "canvas",
+}
+
+NOISE_ACTIONS = {"clickancestor", "showcontextmenu", "dodefault"}
+
+TEXT_VALUE_ROLES = {"text", "entry", "spin button", "combo box", "search box", "autocomplete"}
 NUMERIC_VALUE_ROLES = {"slider", "spin button", "progress bar", "scroll bar"}
 WINDOW_CONTAINER_ROLES = {"frame", "window", "dialog", "alert"}
 
@@ -139,6 +175,38 @@ class PerceptionEngine:
         self.max_captures = max_captures
         self._snapshots: dict[str, ElementSnapshot] = {}
         self._last_dhash: dict[str, tuple[str, str]] = {}  # window_id -> (dhash, image_path)
+        self._a11y_ensured = False
+
+    def ensure_a11y_bus_enabled(self) -> None:
+        """Enable org.a11y.Status.IsEnabled live over session D-Bus once so Firefox/Zen/GTK/Qt publish AT-SPI2 trees."""
+        if self._a11y_ensured or os.environ.get("AGY_DESKTOP_NO_A11Y_DBUS") == "1":
+            return
+        self._a11y_ensured = True
+        gdbus = shutil.which("gdbus")
+        if not gdbus:
+            return
+        try:
+            subprocess.run(
+                [
+                    gdbus,
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.a11y.Bus",
+                    "--object-path",
+                    "/org/a11y/bus",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.a11y.Status",
+                    "IsEnabled",
+                    "<true>",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+        except Exception:
+            pass
 
     def get_snapshot(self, window_id: str) -> ElementSnapshot | None:
         return self._snapshots.get(window_id)
@@ -265,8 +333,9 @@ class PerceptionEngine:
         return ""
 
     def inspect_ui(
-        self, win: WindowInfo, max_depth: int = 12, max_nodes: int = 400
+        self, win: WindowInfo, max_depth: int = 20, max_nodes: int = 150, max_visited: int = 2500
     ) -> list[UIElement]:
+        self.ensure_a11y_bus_enabled()
         root_node, frame_rect, Atspi = self._get_atspi_window_root(win)
         if not root_node:
             snap = ElementSnapshot(snapshot_id=str(uuid.uuid4())[:8], window_id=win.stable_id)
@@ -279,12 +348,22 @@ class PerceptionEngine:
 
         def walk(node, depth: int) -> None:
             nonlocal visited
-            if not node or depth > max_depth or visited >= max_nodes or len(elements) >= max_nodes:
+            if not node or depth > max_depth or visited >= max_visited or len(elements) >= max_nodes:
                 return
             visited += 1
             try:
                 role = (node.get_role_name() or "").lower()
                 name = (node.get_name() or "").strip()
+
+                # Skip offscreen / hidden subtrees cleanly when state-set reports non-showing
+                ss = None
+                try:
+                    ss = node.get_state_set()
+                    if ss and depth > 1 and not ss.contains(Atspi.StateType.VISIBLE):
+                        return
+                except Exception:
+                    ss = None
+
                 comp = node.get_component_iface()
                 bbox = (0, 0, 0, 0)
                 visible = True
@@ -296,6 +375,10 @@ class PerceptionEngine:
                         bbox = calibrate_atspi_bbox(
                             ext.x, ext.y, ext.width, ext.height, win, frame_rect=frame_rect
                         )
+                        if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                            visible = False
+                else:
+                    visible = False
 
                 act_iface = node.get_action_iface()
                 actions: list[str] = []
@@ -305,25 +388,33 @@ class PerceptionEngine:
                         if aname:
                             actions.append(aname)
 
-                if visible and (role in INTERACTIVE_ROLES or actions):
-                    eid = len(elements) + 1
-                    el = UIElement(
-                        element_id=eid,
-                        role=role,
-                        name=name[:120],
-                        states=self._extract_states(node),
-                        actions=actions,
-                        norm_bbox=bbox,
-                        value=self._extract_value(node, role),
-                        source="atspi",
-                    )
-                    elements.append(el)
-                    node_refs[eid] = node
+                meaningful_actions = [a for a in actions if a.lower() not in NOISE_ACTIONS]
+                is_interactive = (role in INTERACTIVE_ROLES) or (
+                    bool(meaningful_actions) and role not in PASSIVE_CONTAINER_ROLES
+                )
+
+                if visible and is_interactive:
+                    # Skip unlabeled non-input widgets with tiny/useless footprints unless they have a value
+                    val = self._extract_value(node, role)
+                    if name or val or role in TEXT_VALUE_ROLES or role in NUMERIC_VALUE_ROLES:
+                        eid = len(elements) + 1
+                        el = UIElement(
+                            element_id=eid,
+                            role=role,
+                            name=name[:120],
+                            states=self._extract_states(node),
+                            actions=meaningful_actions or actions,
+                            norm_bbox=bbox,
+                            value=val,
+                            source="atspi",
+                        )
+                        elements.append(el)
+                        node_refs[eid] = node
             except Exception:
                 pass
 
             try:
-                cc = min(node.get_child_count(), 60)
+                cc = min(node.get_child_count(), 80)
                 for i in range(cc):
                     walk(node.get_child_at_index(i), depth + 1)
             except Exception:

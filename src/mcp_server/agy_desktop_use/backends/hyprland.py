@@ -133,7 +133,12 @@ class HyprlandBackend:
         )
 
     def launch_app(self, command: str, args: list[str] | None = None) -> None:
-        full = shlex.join([command, *args]) if args else command
+        base_cmd = shlex.join([command, *args]) if args else command
+        a11y_prefix = (
+            "env ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1 "
+            "QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 "
+        )
+        full = base_cmd if base_cmd.lstrip().startswith("env ") else f"{a11y_prefix}{base_cmd}"
         self._dispatch(
             f"hl.dsp.exec_cmd({_lua_quote(full)})",
             ["exec", full],

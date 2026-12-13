@@ -517,7 +517,9 @@ class SwayHeadlessBackend:
         env["WAYLAND_DISPLAY"] = self._wayland_display
         env["SWAYSOCK"] = self._swaysock
         env["ACCESSIBILITY_ENABLED"] = "1"
+        env["GNOME_ACCESSIBILITY"] = "1"
         env["QT_ACCESSIBILITY"] = "1"
+        env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
         env["MOZ_ENABLE_WAYLAND"] = "1"
         env["ELECTRON_OZONE_PLATFORM_HINT"] = "auto"
         argv = [command, *args] if args else shlex.split(command)

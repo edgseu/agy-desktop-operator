@@ -445,7 +445,7 @@ def create_server(
     @mcp.tool()
     def inspect_ui(
         window_id: str,
-        max_depth: int = 12,
+        max_depth: int = 20,
         query: str | None = None,
         diff_only: bool = False,
         compact: bool = True,

@@ -30,7 +30,11 @@ def test_hyprland_lua_dispatch_commands_and_fallback() -> None:
         bk.send_shortcut("CTRL", "l", "0x55eca64b59a0")
 
     assert calls[0] == ["hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0x55eca64b59a0" })']
-    assert calls[1] == ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("zen-browser https://www.youtube.com")']
+    assert calls[1] == [
+        "hyprctl",
+        "dispatch",
+        'hl.dsp.exec_cmd("env ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1 QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 zen-browser https://www.youtube.com")',
+    ]
     assert calls[2] == [
         "hyprctl",
         "dispatch",
