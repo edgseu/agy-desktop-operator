@@ -636,7 +636,7 @@ class PolicyGate:
                 if FILE_DELETE_CMD_PATTERN.search(text):
                     return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
 
-        if tool == "press_keys" and keys and win and FILE_MANAGER_CLASSES.search(win.window_class):
+        if tool in ("press_keys", "hold_keys") and keys and win and FILE_MANAGER_CLASSES.search(win.window_class):
             if any(k.strip().lower() in ("delete", "del") for k in keys):
                 return "HARD_BLOCK: Delete key is blocked inside file managers"
 

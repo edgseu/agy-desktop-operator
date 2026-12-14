@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
+from typing import Callable
 
 from .guard import ActiveInputRegistry
 
@@ -118,3 +120,31 @@ class PointerDriver:
         wayland_display: str | None = None,
     ) -> None:
         self._run(["scroll", str(dx), str(dy), str(x), str(y), str(extent_w), str(extent_h)], wayland_display)
+
+    def hold_mouse(
+        self,
+        button: str,
+        x: int,
+        y: int,
+        extent_w: int,
+        extent_h: int,
+        duration_ms: int,
+        *,
+        wayland_display: str | None = None,
+        stop_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Move to (x, y), press & hold mouse button for duration_ms, guaranteed release even on STOP."""
+        dur = max(20, min(10000, int(duration_ms)))
+        self.move(x, y, extent_w, extent_h, wayland_display=wayland_display)
+        self.down(button, wayland_display=wayland_display)
+        aborted = False
+        try:
+            deadline = time.monotonic() + (dur / 1000.0)
+            while time.monotonic() < deadline:
+                if (self.guard and self.guard.abort_event.is_set()) or (stop_check and stop_check()):
+                    aborted = True
+                    break
+                time.sleep(min(0.025, max(0.005, deadline - time.monotonic())))
+        finally:
+            self.up(button, wayland_display=wayland_display)
+        return not aborted

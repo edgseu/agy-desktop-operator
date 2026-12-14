@@ -711,3 +711,54 @@ class PerceptionEngine:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             crop.save(out_path, format="JPEG", quality=80)
         return out_path
+
+    def render_burst_contact_sheet(
+        self,
+        frames: list[tuple[int, Path]],
+        out_path: Path,
+        max_width: int = 1280,
+    ) -> Path:
+        """Stitch 1..6 timed capture frames into ONE labeled contact-sheet PNG (1 vision read instead of N)."""
+        valid: list[tuple[int, Image.Image]] = []
+        try:
+            for offset_ms, fpath in frames:
+                if fpath.exists():
+                    with Image.open(fpath) as im:
+                        valid.append((offset_ms, im.convert("RGB")))
+            if not valid:
+                raise ValueError("No valid burst frames to stitch")
+
+            count = len(valid)
+            cols = 1 if count == 1 else (2 if count in (2, 4) else 3)
+            rows = (count + cols - 1) // cols
+            pad = 6
+            tile_w = max(120, (max_width - pad * (cols + 1)) // cols)
+            src_w, src_h = valid[0][1].size
+            tile_h = max(80, round(tile_w * (src_h / max(1, src_w))))
+
+            sheet_w = cols * tile_w + pad * (cols + 1)
+            sheet_h = rows * tile_h + pad * (rows + 1)
+            sheet = Image.new("RGB", (sheet_w, sheet_h), "#111216")
+            draw = ImageDraw.Draw(sheet)
+
+            for idx, (offset_ms, im) in enumerate(valid):
+                r, c = divmod(idx, cols)
+                resized = im.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                ox = pad + c * (tile_w + pad)
+                oy = pad + r * (tile_h + pad)
+                sheet.paste(resized, (ox, oy))
+                tag = f"+{offset_ms}ms"
+                tw = 7 * len(tag) + 10
+                draw.rectangle([ox + 4, oy + 4, ox + 4 + tw, oy + 20], fill="#000000")
+                draw.text((ox + 9, oy + 7), tag, fill="#ffffff")
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            sheet.save(out_path, format="PNG", optimize=True)
+        finally:
+            for _, im in valid:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+        self._prune_captures()
+        return out_path

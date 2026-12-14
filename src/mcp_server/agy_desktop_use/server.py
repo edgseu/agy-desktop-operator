@@ -9,6 +9,8 @@ import io
 import json
 import os
 import signal
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -1167,6 +1169,202 @@ def create_server(
             keyboard.press_keys(keys, wayland_display=wdisp)
             out = {"ok": True}
         out.update(_refresh_post_action_obs(win, prev_els, verify))
+        return out
+
+    def _capture_burst_frames(
+        win: WindowInfo,
+        bk: Any,
+        duration_ms: int,
+        burst_frames: int,
+        done_event: threading.Event,
+    ) -> tuple[str | None, list[int]]:
+        """Capture `burst_frames` (1..6) evenly spaced frames while an input is held and stitch into ONE PNG."""
+        count = max(0, min(6, int(burst_frames)))
+        if count <= 0:
+            return None, []
+        interval_s = max(0.04, (duration_ms / 1000.0) / max(1, count))
+        captured: list[tuple[int, Path]] = []
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tpath = Path(tmpdir)
+            for idx in range(count):
+                if gate.is_stopped() or input_guard.abort_event.is_set():
+                    break
+                offset_ms = round((time.monotonic() - t0) * 1000)
+                fp = tpath / f"f_{idx}.png"
+                try:
+                    bk.capture_window(win.stable_id, fp)
+                    captured.append((offset_ms, fp))
+                except Exception:
+                    pass
+                if idx + 1 < count:
+                    if done_event.wait(timeout=interval_s):
+                        # Input ended; capture one final frame if room
+                        if len(captured) < count:
+                            final_ms = round((time.monotonic() - t0) * 1000)
+                            fp_end = tpath / f"f_end.png"
+                            try:
+                                bk.capture_window(win.stable_id, fp_end)
+                                captured.append((final_ms, fp_end))
+                            except Exception:
+                                pass
+                        break
+            if not captured:
+                return None, []
+            ts = int(time.time() * 1000)
+            out_path = gate.captures_dir / f"burst_{win.stable_id}_{ts}.png"
+            perception.render_burst_contact_sheet(captured, out_path)
+            return str(out_path), [ms for ms, _ in captured]
+
+    @mcp.tool()
+    def hold_keys(
+        window_id: str,
+        keys: list[str],
+        duration_ms: int = 300,
+        burst_frames: int = 0,
+        mode: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Hold key(s)/modifier(s) for exact duration_ms (20..10000 ms), optionally capturing a single burst contact sheet."""
+        win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"hold_keys:{win.window_class}"):
+            return lock_err
+        dur = max(20, min(10000, int(duration_ms)))
+        bf = max(0, min(6, int(burst_frames)))
+        decision = _evaluate_and_gate(
+            "hold_keys",
+            win=win,
+            keys=keys,
+            approval_id=approval_id,
+            action_params={"keys": keys, "duration_ms": dur, "burst_frames": bf},
+            summary=f"Hold {'+'.join(keys)} for {dur}ms in {win.window_class}",
+            mode=mode,
+            audit_details={"keys": keys, "duration_ms": dur, "burst_frames": bf},
+        )
+        if not decision.allowed:
+            return decision.model_dump()
+        input_guard.clear_abort()
+        _mark_active("hold_keys", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
+
+        done_ev = threading.Event()
+        burst_result: dict[str, Any] = {"path": None, "timestamps": []}
+        burst_thread: threading.Thread | None = None
+        if bf > 0:
+            def _run_burst() -> None:
+                p, ts_list = _capture_burst_frames(win, bk, dur, bf, done_ev)
+                burst_result["path"] = p
+                burst_result["timestamps"] = ts_list
+
+            burst_thread = threading.Thread(target=_run_burst, daemon=True)
+            burst_thread.start()
+
+        completed = keyboard.hold_keys(
+            keys,
+            dur,
+            wayland_display=wdisp,
+            stop_check=gate.is_stopped,
+        )
+        done_ev.set()
+        if burst_thread:
+            burst_thread.join(timeout=5.0)
+
+        snap = perception.issue_observation(win)
+        out: dict[str, Any] = {
+            "ok": completed,
+            "completed": completed,
+            "duration_ms": dur,
+            "observation_id": snap.observation_id,
+        }
+        if not completed:
+            out["reason"] = "EMERGENCY_STOP_ACTIVE"
+            out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
+        if burst_result["path"]:
+            out["burst_sheet_path"] = burst_result["path"]
+            out["frame_timestamps_ms"] = burst_result["timestamps"]
+        return out
+
+    @mcp.tool()
+    def hold_mouse(
+        window_id: str,
+        x: float,
+        y: float,
+        button: str = "left",
+        duration_ms: int = 300,
+        burst_frames: int = 0,
+        observation_id: str | None = None,
+        mode: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Hold a mouse button at 0..1000 window coordinates for exact duration_ms (20..10000 ms) with optional burst contact sheet."""
+        win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"hold_mouse:{win.window_class}"):
+            return lock_err
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=False):
+            return obs_err
+        dur = max(20, min(10000, int(duration_ms)))
+        bf = max(0, min(6, int(burst_frames)))
+        decision = _evaluate_and_gate(
+            "hold_mouse",
+            win=win,
+            approval_id=approval_id,
+            action_params={"x": round(x, 1), "y": round(y, 1), "button": button, "duration_ms": dur, "burst_frames": bf},
+            summary=f"Hold {button} mouse ({x:.0f},{y:.0f}) for {dur}ms in {win.window_class}",
+            mode=mode,
+            audit_details={"x": x, "y": y, "button": button, "duration_ms": dur, "burst_frames": bf},
+        )
+        if not decision.allowed:
+            return decision.model_dump()
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=True):
+            return obs_err
+        input_guard.clear_abort()
+        _mark_active("hold_mouse", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
+
+        lx, ly = norm_to_window_logical(x, y, win)
+        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+
+        done_ev = threading.Event()
+        burst_result: dict[str, Any] = {"path": None, "timestamps": []}
+        burst_thread: threading.Thread | None = None
+        if bf > 0:
+            def _run_burst() -> None:
+                p, ts_list = _capture_burst_frames(win, bk, dur, bf, done_ev)
+                burst_result["path"] = p
+                burst_result["timestamps"] = ts_list
+
+            burst_thread = threading.Thread(target=_run_burst, daemon=True)
+            burst_thread.start()
+
+        completed = pointer.hold_mouse(
+            button,
+            vx,
+            vy,
+            ew,
+            eh,
+            dur,
+            wayland_display=wdisp,
+            stop_check=gate.is_stopped,
+        )
+        done_ev.set()
+        if burst_thread:
+            burst_thread.join(timeout=5.0)
+
+        snap = perception.issue_observation(win)
+        out: dict[str, Any] = {
+            "ok": completed,
+            "completed": completed,
+            "duration_ms": dur,
+            "observation_id": snap.observation_id,
+        }
+        if not completed:
+            out["reason"] = "EMERGENCY_STOP_ACTIVE"
+            out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
+        if burst_result["path"]:
+            out["burst_sheet_path"] = burst_result["path"]
+            out["frame_timestamps_ms"] = burst_result["timestamps"]
         return out
 
     @mcp.tool()
