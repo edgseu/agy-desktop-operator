@@ -118,11 +118,7 @@ class ControlPlaneServer:
         args = req.get("args") or {}
 
         if cmd == "status":
-            if self._on_list_windows:
-                try:
-                    self.gate.update_runtime(windows=self._on_list_windows())
-                except Exception:
-                    pass
+            # Read-only status query: never overwrite another active server's status.json with empty idle fields.
             return {"ok": True, "status": self.gate._build_status_payload(self.gate.refresh())}
 
         if cmd == "stop":
@@ -198,6 +194,78 @@ class ControlPlaneServer:
         return {"ok": False, "error": f"Unknown control command: {cmd}"}
 
 
+BROADCAST_CMDS = {
+    "stop",
+    "resume",
+    "set_policy",
+    "toggle_scope",
+    "approve",
+    "trust_app",
+    "deny",
+    "cancel_plan",
+}
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _discover_live_sockets(runtime_dir: Path) -> list[tuple[int, Path]]:
+    """Find all live per-PID control sockets (`ctrl-<pid>.sock`) and reap dead ones."""
+    live: list[tuple[int, Path]] = []
+    if not runtime_dir.exists():
+        return live
+    for p in sorted(runtime_dir.glob("ctrl-*.sock")):
+        stem = p.stem  # ctrl-<pid>
+        try:
+            pid = int(stem.split("-", 1)[1])
+        except Exception:
+            continue
+        if _pid_is_alive(pid):
+            live.append((pid, p))
+        else:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+    legacy = runtime_dir / "control.sock"
+    if legacy.exists():
+        live.append((0, legacy))
+    return live
+
+
+def _query_socket(sock_path: Path, payload_bytes: bytes, timeout: float) -> dict[str, Any] | None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sock_path))
+            s.sendall(payload_bytes)
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if raw:
+                return json.loads(raw)
+    except Exception:
+        return None
+    return None
+
+
 def send_control_command(
     cmd: str,
     args: dict[str, Any] | None = None,
@@ -207,30 +275,38 @@ def send_control_command(
     notify: bool = True,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Send a control command to the live MCP server over Unix socket, falling back to direct canonical state."""
+    """Route control commands to per-PID MCP server sockets (broadcasting policy/stop, targeting active PID for runtime)."""
     gate = PolicyGate(data_dir=data_dir, runtime_dir=runtime_dir)
-    sock_path = gate.control_socket_path
-    if sock_path.exists():
+    live = _discover_live_sockets(gate.runtime_dir)
+    payload_bytes = (json.dumps({"cmd": cmd, "args": args or {}, "notify": notify}) + "\n").encode("utf-8")
+
+    # Determine preferred active server PID from status.json (the server running Sway or most recent tool)
+    preferred_pid = 0
+    if gate.status_path.exists():
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
-                s.connect(str(sock_path))
-                payload = json.dumps({"cmd": cmd, "args": args or {}, "notify": notify}) + "\n"
-                s.sendall(payload.encode("utf-8"))
-                chunks: list[bytes] = []
-                while True:
-                    chunk = s.recv(8192)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
-                        break
-                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-                if raw:
-                    return json.loads(raw)
+            st_data = json.loads(gate.status_path.read_text(encoding="utf-8"))
+            preferred_pid = int(st_data.get("server_pid") or 0)
         except Exception:
-            # Stale socket or server shutting down; fall through to direct canonical state mutation.
-            pass
+            preferred_pid = 0
+
+    # Order sockets with preferred_pid first
+    live.sort(key=lambda item: (0 if item[0] == preferred_pid and preferred_pid > 0 else 1, -item[0]))
+
+    if cmd in BROADCAST_CMDS and live:
+        first_resp: dict[str, Any] | None = None
+        for idx, (_pid, spath) in enumerate(live):
+            # Only trigger notification on the first server so STOP doesn't double-notify
+            pbytes = payload_bytes if idx == 0 else (json.dumps({"cmd": cmd, "args": args or {}, "notify": False}) + "\n").encode("utf-8")
+            resp = _query_socket(spath, pbytes, timeout)
+            if resp is not None and first_resp is None:
+                first_resp = resp
+        if first_resp is not None:
+            return first_resp
+    elif live:
+        for _pid, spath in live:
+            resp = _query_socket(spath, payload_bytes, timeout)
+            if resp is not None:
+                return resp
 
     # Fallback: operate directly on canonical state files (zero idle daemons required).
     srv = ControlPlaneServer(gate)

@@ -44,7 +44,7 @@ BarWidget {
   property int previewRev: 0
   property bool pulseHigh: false
 
-  readonly property bool shouldShow: root.previewVisible || root.isStopped || root.hasPending || root.hasPlan || root.humanTakeover || root.backgroundRunning || root.isActive
+  readonly property bool shouldShow: root.previewVisible || root.popupOpen || root.isStopped || root.hasPending || root.hasPlan || root.humanTakeover || root.backgroundRunning || root.isActive
   readonly property bool isAlert: root.isStopped || root.hasPending
   readonly property bool needsLivenessCheck: !root.previewVisible && (
     ((root.isActive || root.hasPending || root.humanTakeover) && root.serverPid > 0)
@@ -66,8 +66,8 @@ BarWidget {
   }
 
   onPopupOpenChanged: {
-    if (popupOpen && root.shouldShow && !root.previewVisible) {
-      root.runCtl(["status"])
+    if (popupOpen && !root.previewVisible) {
+      root.reloadStatus()
     }
   }
 
@@ -393,6 +393,10 @@ BarWidget {
     target: "agyDesktop"
     function sync(): void {
       root.reloadStatus()
+    }
+    function toggle(): void {
+      root.reloadStatus()
+      root.popupOpen = !root.popupOpen
     }
   }
 

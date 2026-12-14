@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -11,9 +12,10 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .models import (
     ApprovalResolution,
@@ -194,7 +196,21 @@ class PolicyGate:
 
     @property
     def control_socket_path(self) -> Path:
-        return self.runtime_dir / "control.sock"
+        return self.runtime_dir / f"ctrl-{os.getpid()}.sock"
+
+    @property
+    def _state_lock_path(self) -> Path:
+        return self.data_dir / "state.lock"
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        self._state_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._state_lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _load_state(self) -> PolicyState:
         if self.state_path.exists():
@@ -225,6 +241,24 @@ class PolicyGate:
         active_tool = str(self._runtime.get("active_tool") or "")
         bg_running = bool(self._runtime.get("background_running"))
         sway_pid = int(self._runtime.get("sway_pid") or 0) if bg_running else 0
+        # Preserve live background session info written by another active MCP server process
+        if not bg_running and self.status_path.exists():
+            try:
+                existing = json.loads(self.status_path.read_text(encoding="utf-8"))
+                other_pid = int(existing.get("server_pid") or 0)
+                other_sway = int(existing.get("sway_pid") or 0)
+                if existing.get("background_running") and other_pid != os.getpid() and other_sway > 1:
+                    try:
+                        os.kill(other_sway, 0)
+                        bg_running = True
+                        sway_pid = other_sway
+                        if active_until <= 0 and float(existing.get("active_until") or 0) > time.time():
+                            active_until = float(existing["active_until"])
+                            active_tool = str(existing.get("active_tool") or "")
+                    except OSError:
+                        pass
+            except Exception:
+                pass
         return {
             "freedom_level": state.freedom_level,
             "mode": state.mode,
@@ -373,8 +407,9 @@ class PolicyGate:
             self._write_status_mirror(self.state, clear_pending=True)
 
     def _save_state(self, state: PolicyState) -> None:
-        self._write_json_atomic(self.state_path, state.model_dump_json(indent=2))
-        self._write_status_mirror(state)
+        with self._file_lock():
+            self._write_json_atomic(self.state_path, state.model_dump_json(indent=2))
+            self._write_status_mirror(state)
 
     def refresh(self) -> PolicyState:
         with self._lock:
