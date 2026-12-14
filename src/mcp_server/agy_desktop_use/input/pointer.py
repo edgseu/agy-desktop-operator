@@ -1,4 +1,4 @@
-"""Wayland virtual pointer driver wrapping bin/wl-vptr."""
+"""Wayland virtual pointer driver wrapping bin/wl-vptr (with ActiveInputRegistry & safe release)."""
 
 from __future__ import annotations
 
@@ -6,24 +6,74 @@ import os
 import subprocess
 from pathlib import Path
 
+from .guard import ActiveInputRegistry
 
 DEFAULT_VPTR = Path(__file__).resolve().parents[4] / "bin" / "wl-vptr"
 
 
 class PointerDriver:
-    def __init__(self, binary_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        binary_path: Path | str | None = None,
+        guard: ActiveInputRegistry | None = None,
+    ) -> None:
         self.binary = str(binary_path or os.environ.get("AGY_WL_VPTR_BIN") or DEFAULT_VPTR)
+        self.guard = guard
+        if self.guard:
+            self.guard.set_vptr_binary(self.binary)
 
-    def _run(self, args: list[str], wayland_display: str | None = None) -> None:
+    def _run(
+        self,
+        args: list[str],
+        wayland_display: str | None = None,
+        *,
+        tracks_button: str | None = None,
+    ) -> None:
         env = os.environ.copy()
         if wayland_display:
             env["WAYLAND_DISPLAY"] = wayland_display
-        res = subprocess.run([self.binary, *args], env=env, capture_output=True, text=True, timeout=10)
-        if res.returncode != 0:
-            raise RuntimeError(f"wl-vptr failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+
+        proc = subprocess.Popen(
+            [self.binary, *args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        if self.guard:
+            self.guard.register_proc(proc)
+            if tracks_button:
+                self.guard.mark_button_down(tracks_button, wayland_display)
+        try:
+            stdout, stderr = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError("wl-vptr timed out")
+        finally:
+            if self.guard:
+                self.guard.unregister_proc(proc)
+                if tracks_button:
+                    self.guard.mark_button_up(tracks_button, wayland_display)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"wl-vptr failed ({proc.returncode}): {(stderr or stdout).strip()}")
 
     def move(self, x: int, y: int, extent_w: int, extent_h: int, wayland_display: str | None = None) -> None:
         self._run(["move", str(x), str(y), str(extent_w), str(extent_h)], wayland_display)
+
+    def down(self, button: str, wayland_display: str | None = None) -> None:
+        self._run(["down", button], wayland_display)
+        if self.guard:
+            self.guard.mark_button_down(button, wayland_display)
+
+    def up(self, button: str, wayland_display: str | None = None) -> None:
+        try:
+            self._run(["up", button], wayland_display)
+        finally:
+            if self.guard:
+                self.guard.mark_button_up(button, wayland_display)
 
     def click(
         self,
@@ -38,7 +88,7 @@ class PointerDriver:
         args = ["click", button, str(x), str(y), str(extent_w), str(extent_h)]
         if double:
             args.append("--double")
-        self._run(args, wayland_display)
+        self._run(args, wayland_display, tracks_button=button)
 
     def drag(
         self,
@@ -54,6 +104,7 @@ class PointerDriver:
         self._run(
             ["drag", str(x1), str(y1), str(x2), str(y2), str(extent_w), str(extent_h), "--steps", str(steps)],
             wayland_display,
+            tracks_button="left",
         )
 
     def scroll(

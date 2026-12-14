@@ -97,9 +97,15 @@ HIGH_SIGNAL_STATES = {
 class ElementSnapshot:
     snapshot_id: str
     window_id: str
+    window_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+    consumed: bool = False
     elements: list[UIElement] = field(default_factory=list)
     node_refs: dict[int, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+
+    @property
+    def observation_id(self) -> str:
+        return self.snapshot_id
 
 
 def image_dhash(image_path: Path | str, hash_size: int = 8) -> str:
@@ -174,8 +180,97 @@ class PerceptionEngine:
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self.max_captures = max_captures
         self._snapshots: dict[str, ElementSnapshot] = {}
+        self._observations: dict[str, ElementSnapshot] = {}
+        self._obs_seq = 0
         self._last_dhash: dict[str, tuple[str, str]] = {}  # window_id -> (dhash, image_path)
         self._a11y_ensured = False
+
+    def _next_observation_id(self) -> str:
+        self._obs_seq += 1
+        return f"obs-{self._obs_seq}"
+
+    def _store_snapshot(self, snap: ElementSnapshot) -> ElementSnapshot:
+        self._snapshots[snap.window_id] = snap
+        self._observations[snap.snapshot_id] = snap
+        if len(self._observations) > 200:
+            oldest = list(self._observations.keys())[:-100]
+            for k in oldest:
+                self._observations.pop(k, None)
+        return snap
+
+    def issue_observation(
+        self, win: WindowInfo, *, elements: list[UIElement] | None = None, node_refs: dict[int, Any] | None = None
+    ) -> ElementSnapshot:
+        """Issue a fresh monotonic observation_id bound to the window's current geometry."""
+        snap = ElementSnapshot(
+            snapshot_id=self._next_observation_id(),
+            window_id=win.stable_id,
+            window_rect=(win.x, win.y, win.width, win.height),
+            consumed=False,
+            elements=list(elements) if elements is not None else [],
+            node_refs=dict(node_refs) if node_refs is not None else {},
+        )
+        return self._store_snapshot(snap)
+
+    def validate_and_consume_observation(
+        self,
+        win: WindowInfo,
+        observation_id: str | None,
+        *,
+        require_id: bool = False,
+        consume: bool = True,
+    ) -> tuple[bool, str | None, str | None]:
+        """Validate observation_id freshness & window geometry, optionally consuming it.
+
+        Returns (ok, error_reason, detail_hint).
+        """
+        if not observation_id:
+            if require_id:
+                return (
+                    False,
+                    "MISSING_OBSERVATION_ID",
+                    "Actions using element_id require observation_id from your latest inspect_ui or capture_window.",
+                )
+            return (True, None, None)
+
+        obs = self._observations.get(observation_id)
+        if not obs:
+            return (False, "STALE_OBSERVATION", f"Unknown or expired observation_id '{observation_id}'.")
+        if obs.window_id != win.stable_id:
+            return (
+                False,
+                "STALE_OBSERVATION",
+                f"observation_id '{observation_id}' belongs to window '{obs.window_id}', not '{win.stable_id}'.",
+            )
+        if obs.consumed:
+            return (
+                False,
+                "STALE_OBSERVATION",
+                f"observation_id '{observation_id}' was already consumed by a prior action.",
+            )
+        latest = self._snapshots.get(win.stable_id)
+        if latest and latest.snapshot_id != observation_id:
+            return (
+                False,
+                "STALE_OBSERVATION",
+                f"observation_id '{observation_id}' was superseded by '{latest.snapshot_id}'.",
+            )
+        ox, oy, ow, oh = obs.window_rect
+        if ow > 0 and oh > 0:
+            if (
+                abs(win.x - ox) > 4
+                or abs(win.y - oy) > 4
+                or abs(win.width - ow) > 4
+                or abs(win.height - oh) > 4
+            ):
+                return (
+                    False,
+                    "STALE_OBSERVATION",
+                    f"Window geometry shifted since '{observation_id}' ({(ox, oy, ow, oh)} -> {(win.x, win.y, win.width, win.height)}).",
+                )
+        if consume:
+            obs.consumed = True
+        return (True, None, None)
 
     def ensure_a11y_bus_enabled(self) -> None:
         """Enable org.a11y.Status.IsEnabled live over session D-Bus once so Firefox/Zen/GTK/Qt publish AT-SPI2 trees."""
@@ -338,8 +433,7 @@ class PerceptionEngine:
         self.ensure_a11y_bus_enabled()
         root_node, frame_rect, Atspi = self._get_atspi_window_root(win)
         if not root_node:
-            snap = ElementSnapshot(snapshot_id=str(uuid.uuid4())[:8], window_id=win.stable_id)
-            self._snapshots[win.stable_id] = snap
+            self.issue_observation(win)
             return []
 
         elements: list[UIElement] = []
@@ -421,19 +515,13 @@ class PerceptionEngine:
                 pass
 
         walk(root_node, 0)
-        self._snapshots[win.stable_id] = ElementSnapshot(
-            snapshot_id=str(uuid.uuid4())[:8],
-            window_id=win.stable_id,
-            elements=elements,
-            node_refs=node_refs,
-        )
+        self.issue_observation(win, elements=elements, node_refs=node_refs)
         return elements
 
     def append_ocr_to_snapshot(self, win: WindowInfo, ocr_items: list[UIElement]) -> list[UIElement]:
         snap = self._snapshots.get(win.stable_id)
-        if not snap:
-            snap = ElementSnapshot(snapshot_id=str(uuid.uuid4())[:8], window_id=win.stable_id)
-            self._snapshots[win.stable_id] = snap
+        if not snap or snap.consumed:
+            snap = self.issue_observation(win)
         snap.elements.extend(ocr_items)
         return snap.elements
 

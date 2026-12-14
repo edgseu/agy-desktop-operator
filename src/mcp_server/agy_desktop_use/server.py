@@ -20,6 +20,7 @@ from .backends.hyprland import HyprlandBackend
 from .backends.sway_headless import SwayHeadlessBackend
 from .control import ControlPlaneServer
 from .input.coordinates import logical_to_virtual_pointer, norm_to_window_logical
+from .input.guard import ActiveInputRegistry
 from .input.keyboard import HYPR_MODIFIER_MAP, KEY_ALIASES, MODIFIER_MAP, KeyboardDriver
 from .input.pointer import PointerDriver
 from .models import PolicyDecision, UIElement, WindowInfo
@@ -38,6 +39,8 @@ from .policy import (
     compute_action_hash,
     detect_host_kind,
 )
+from .recovery import make_recovery
+from .task_lock import TaskLockManager
 
 APP_URI = "ui://desktop-use/control.html"
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
@@ -104,7 +107,28 @@ def create_server(
     allow_app_tools = (host_kind != "cli") if enable_app_tools is None else bool(enable_app_tools)
     timeout_sec = _default_approval_timeout() if approval_timeout is None else max(0.0, float(approval_timeout))
 
-    gate = PolicyGate(data_dir=data_dir, runtime_dir=runtime_dir, host_kind=host_kind)
+    input_guard = ActiveInputRegistry()
+    task_locks_holder: list[TaskLockManager] = []
+
+    def _on_emergency_stop() -> None:
+        try:
+            input_guard.release_all()
+        except Exception:
+            pass
+        if task_locks_holder:
+            try:
+                task_locks_holder[0].release_all_for_pid(os.getpid())
+            except Exception:
+                pass
+
+    gate = PolicyGate(
+        data_dir=data_dir,
+        runtime_dir=runtime_dir,
+        host_kind=host_kind,
+        on_emergency_stop=_on_emergency_stop,
+    )
+    task_locks = TaskLockManager(gate.runtime_dir)
+    task_locks_holder.append(task_locks)
     hypr = HyprlandBackend()
 
     def _on_sway_idle_stop() -> None:
@@ -113,8 +137,8 @@ def create_server(
 
     sway = SwayHeadlessBackend(data_dir=gate.runtime_dir, on_idle_stop=_on_sway_idle_stop)
     perception = PerceptionEngine(captures_dir=gate.captures_dir)
-    pointer = PointerDriver()
-    keyboard = KeyboardDriver()
+    pointer = PointerDriver(guard=input_guard)
+    keyboard = KeyboardDriver(guard=input_guard)
 
     def _active_mode(mode: str | None = None) -> str:
         if mode in ("watch", "background"):
@@ -236,13 +260,71 @@ def create_server(
             raise ValueError(f"Window '{window_id}' not found in {_active_mode(mode)} mode")
         return win, bk, wdisp
 
-    def _ensure_focused_and_assert(win: WindowInfo, bk: Any) -> None:
+    def _ensure_focused_and_assert(win: WindowInfo, bk: Any) -> dict[str, Any] | None:
         active = bk.get_active_window()
         if not active or active.stable_id != win.stable_id:
             bk.focus_window(win.address)
             time.sleep(0.08)
             active = bk.get_active_window()
-        gate.assert_focus_lock(win.stable_id, active)
+        try:
+            gate.assert_focus_lock(win.stable_id, active)
+            return None
+        except RuntimeError as exc:
+            return {
+                "ok": False,
+                "allowed": False,
+                "reason": "FOCUS_LOCK_ABORT",
+                "detail": str(exc),
+                "recovery": make_recovery("FOCUS_LOCK_ABORT", window_id=win.stable_id, hint=str(exc)),
+            }
+
+    def _acquire_mode_lock(mode: str | None = None, label: str = "", wait_seconds: float = 10.0) -> dict[str, Any] | None:
+        eff_mode = _active_mode(mode)
+        res = task_locks.acquire(
+            eff_mode,
+            owner_pid=os.getpid(),
+            host_kind=host_kind,
+            label=label,
+            ttl_seconds=90.0,
+            wait_seconds=wait_seconds,
+        )
+        if not res.get("ok"):
+            return res
+        gate.update_runtime(task_locks=task_locks.status())
+        return None
+
+    def _check_observation(
+        win: WindowInfo,
+        observation_id: str | None,
+        *,
+        require_id: bool = False,
+        consume: bool = True,
+    ) -> dict[str, Any] | None:
+        ok, err_reason, hint = perception.validate_and_consume_observation(
+            win, observation_id, require_id=require_id, consume=consume
+        )
+        if ok:
+            return None
+        reason = err_reason or "STALE_OBSERVATION"
+        return {
+            "ok": False,
+            "allowed": False,
+            "reason": reason,
+            "recovery": make_recovery(reason, window_id=win.stable_id, hint=hint),
+        }
+
+    def _refresh_post_action_obs(win: WindowInfo, prev_els: list[UIElement], verify: str) -> dict[str, Any]:
+        """Always issue a fresh observation_id after a mutating action; attach semantic diff if requested."""
+        if verify == "semantic":
+            time.sleep(0.15)
+            curr = perception.inspect_ui(win)
+            snap = perception.get_snapshot(win.stable_id)
+            return {
+                "observation_id": snap.observation_id if snap else "",
+                "diff": compute_semantic_diff(prev_els, curr),
+            }
+        snap = perception.issue_observation(win, elements=prev_els)
+        return {"observation_id": snap.observation_id}
 
     def _resolve_element(win: WindowInfo, element_id: int) -> UIElement:
         snap = perception.get_snapshot(win.stable_id)
@@ -341,6 +423,14 @@ def create_server(
 
     def _cleanup_on_exit() -> None:
         try:
+            input_guard.release_all()
+        except Exception:
+            pass
+        try:
+            task_locks.release_all_for_pid(os.getpid())
+        except Exception:
+            pass
+        try:
             control_server.stop()
         except Exception:
             pass
@@ -358,6 +448,8 @@ def create_server(
     mcp._agy_control = control_server  # type: ignore[attr-defined]
     mcp._agy_perception = perception  # type: ignore[attr-defined]
     mcp._agy_sway = sway  # type: ignore[attr-defined]
+    mcp._agy_input_guard = input_guard  # type: ignore[attr-defined]
+    mcp._agy_task_locks = task_locks  # type: ignore[attr-defined]
 
     # ── MCP App Resource & Panel ──────────────────────────────────────────
 
@@ -415,8 +507,37 @@ def create_server(
             "human_takeover": s.human_takeover,
             "host_kind": host_kind,
             "background_session": sway.status(),
+            "task_locks": task_locks.status(),
             "pending_approval": s.pending_approval.model_dump() if s.pending_approval else None,
         }
+
+    @mcp.tool()
+    def begin_task(label: str = "", mode: str | None = None, wait_seconds: float = 15.0) -> dict[str, Any]:
+        """Acquire exclusive task ownership lock for watch (Hyprland) or background (Headless Sway) mode."""
+        eff_mode = _active_mode(mode)
+        res = task_locks.acquire(
+            eff_mode,
+            owner_pid=os.getpid(),
+            host_kind=host_kind,
+            label=label,
+            ttl_seconds=90.0,
+            wait_seconds=wait_seconds,
+        )
+        if res.get("ok"):
+            input_guard.clear_abort()
+            gate.update_runtime(active_tool="begin_task", ttl_seconds=25.0, task_locks=task_locks.status())
+        return res
+
+    @mcp.tool()
+    def end_task(mode: str | None = None) -> dict[str, Any]:
+        """Release task ownership lock for watch or background mode (or both if mode is omitted)."""
+        if mode in ("watch", "background"):
+            res = task_locks.release(mode, owner_pid=os.getpid())
+        else:
+            task_locks.release_all_for_pid(os.getpid())
+            res = {"ok": True, "released": True, "mode": "all"}
+        gate.update_runtime(task_locks=task_locks.status())
+        return res
 
     @mcp.tool()
     def list_windows(mode: str | None = None) -> list[dict[str, Any]]:
@@ -465,20 +586,24 @@ def create_server(
         snap = perception.get_snapshot(win.stable_id)
 
         if diff_only and prev_els:
+            obs_id = snap.observation_id if snap else ""
             return {
                 "window_id": win.stable_id,
                 "window_class": win.window_class,
                 "title": win.title,
-                "snapshot_id": snap.snapshot_id if snap else "",
+                "observation_id": obs_id,
+                "snapshot_id": obs_id,
                 "total_elements": len(elements),
                 "diff": compute_semantic_diff(prev_els, elements),
             }
 
+        obs_id = snap.observation_id if snap else ""
         return {
             "window_id": win.stable_id,
             "window_class": win.window_class,
             "title": win.title,
-            "snapshot_id": snap.snapshot_id if snap else "",
+            "observation_id": obs_id,
+            "snapshot_id": obs_id,
             "total_elements": len(elements),
             "elements": _format_elements(elements, compact=compact, query=query, limit=80),
         }
@@ -511,15 +636,21 @@ def create_server(
         if skip_if_unchanged and region is None and prev_hash and prev_hash[0] == dhash and Path(prev_hash[1]).exists():
             raw_path.unlink(missing_ok=True)
             snap = perception.get_snapshot(win.stable_id)
+            if snap and snap.consumed:
+                snap = perception.issue_observation(win, elements=snap.elements, node_refs=snap.node_refs)
+            obs_id = snap.observation_id if snap else ""
             return {
                 "unchanged": True,
                 "image_path": prev_hash[1],
                 "window_id": win.stable_id,
-                "snapshot_id": snap.snapshot_id if snap else "",
+                "observation_id": obs_id,
+                "snapshot_id": obs_id,
                 "element_count": len(snap.elements) if snap else 0,
             }
 
         elements = perception.inspect_ui(win) if (som or ocr) else []
+        if not (som or ocr):
+            perception.issue_observation(win)
         if ocr or (som and len(elements) < 3):
             ocr_els = perception.ocr_elements(raw_path, start_id=len(elements) + 1)
             elements = perception.append_ocr_to_snapshot(win, ocr_els)
@@ -543,12 +674,14 @@ def create_server(
             perception.record_capture_hash(win.stable_id, dhash, str(out_path))
 
         snap = perception.get_snapshot(win.stable_id)
+        obs_id = snap.observation_id if snap else ""
         return {
             "unchanged": False,
             "image_path": str(out_path),
             "raw_path": str(raw_path),
             "window_id": win.stable_id,
-            "snapshot_id": snap.snapshot_id if snap else "",
+            "observation_id": obs_id,
+            "snapshot_id": obs_id,
             "element_count": len(elements),
             "elements": _format_elements(elements, compact=compact, query=query, limit=80),
         }
@@ -766,12 +899,17 @@ def create_server(
         window_id: str,
         element_id: int,
         action: str = "click",
+        observation_id: str | None = None,
         verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke an AT-SPI2 widget action directly without moving the mouse. Set verify='semantic' for compact diff."""
+        """Invoke an AT-SPI2 widget action directly (requires observation_id for element_id)."""
         win, _, _ = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"ui_do_action:{win.window_class}"):
+            return lock_err
+        if obs_err := _check_observation(win, observation_id, require_id=True, consume=False):
+            return obs_err
         snap = perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else perception.inspect_ui(win)
         el_name = next((e.name for e in prev_els if e.element_id == element_id), "")
@@ -787,11 +925,13 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        if obs_err := _check_observation(win, observation_id, require_id=True, consume=True):
+            return obs_err
+        input_guard.clear_abort()
         _mark_active("ui_do_action")
         target_name = perception.do_atspi_action(win, element_id, action_name=action)
         out: dict[str, Any] = {"ok": True, "target": target_name}
-        if verify == "semantic":
-            out["diff"] = _semantic_verify_diff(win, prev_els)
+        out.update(_refresh_post_action_obs(win, prev_els, verify))
         return out
 
     @mcp.tool()
@@ -802,12 +942,18 @@ def create_server(
         element_id: int | None = None,
         button: str = "left",
         double: bool = False,
+        observation_id: str | None = None,
         verify: str = "none",
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
-        """Click at 0..1000 window-relative coordinates OR by Set-of-Mark element_id. Set verify='semantic' for compact diff."""
+        """Click at 0..1000 window-relative coordinates OR by element_id (observation_id required for element_id, validated whenever passed)."""
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"click:{win.window_class}"):
+            return lock_err
+        require_obs = element_id is not None and (x is None or y is None)
+        if obs_err := _check_observation(win, observation_id, require_id=require_obs, consume=False):
+            return obs_err
         snap = perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
         el_name = ""
@@ -844,14 +990,17 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        if obs_err := _check_observation(win, observation_id, require_id=require_obs, consume=True):
+            return obs_err
+        input_guard.clear_abort()
         _mark_active("click")
-        _ensure_focused_and_assert(win, bk)
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
         lx, ly = norm_to_window_logical(x, y, win)
         vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
         pointer.click(button, vx, vy, ew, eh, double=double, wayland_display=wdisp)
         out: dict[str, Any] = {"ok": True, "logical": [lx, ly]}
-        if verify == "semantic":
-            out["diff"] = _semantic_verify_diff(win, prev_els)
+        out.update(_refresh_post_action_obs(win, prev_els, verify))
         return out
 
     @mcp.tool()
@@ -861,11 +1010,16 @@ def create_server(
         y1: float,
         x2: float,
         y2: float,
+        observation_id: str | None = None,
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
         """Drag between 0..1000 window-relative coordinates."""
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"drag:{win.window_class}"):
+            return lock_err
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=False):
+            return obs_err
         decision = _evaluate_and_gate(
             "drag",
             win=win,
@@ -876,15 +1030,20 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=True):
+            return obs_err
+        input_guard.clear_abort()
         _mark_active("drag")
-        _ensure_focused_and_assert(win, bk)
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
         mons = bk.list_monitors()
         lx1, ly1 = norm_to_window_logical(x1, y1, win)
         lx2, ly2 = norm_to_window_logical(x2, y2, win)
         vx1, vy1, ew, eh = logical_to_virtual_pointer(lx1, ly1, mons)
         vx2, vy2, _, _ = logical_to_virtual_pointer(lx2, ly2, mons)
         pointer.drag(vx1, vy1, vx2, vy2, ew, eh, wayland_display=wdisp)
-        return {"ok": True}
+        snap = perception.issue_observation(win)
+        return {"ok": True, "observation_id": snap.observation_id}
 
     @mcp.tool()
     def scroll(
@@ -893,11 +1052,16 @@ def create_server(
         y: float,
         dx: float = 0.0,
         dy: float = 1.0,
+        observation_id: str | None = None,
         mode: str | None = None,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
         """Scroll at 0..1000 window-relative coordinates."""
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"scroll:{win.window_class}"):
+            return lock_err
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=False):
+            return obs_err
         decision = _evaluate_and_gate(
             "scroll",
             win=win,
@@ -909,12 +1073,17 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        if obs_err := _check_observation(win, observation_id, require_id=False, consume=True):
+            return obs_err
+        input_guard.clear_abort()
         _mark_active("scroll")
-        _ensure_focused_and_assert(win, bk)
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
         lx, ly = norm_to_window_logical(x, y, win)
         vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
         pointer.scroll(dx, dy, vx, vy, ew, eh, wayland_display=wdisp)
-        return {"ok": True}
+        snap = perception.issue_observation(win)
+        return {"ok": True, "observation_id": snap.observation_id}
 
     @mcp.tool()
     def type_text(
@@ -927,6 +1096,8 @@ def create_server(
     ) -> dict[str, Any]:
         """Type text into the target window (preserves clipboard on paste; terminal sudo/rm hard-blocked)."""
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"type_text:{win.window_class}"):
+            return lock_err
         snap = perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
         decision = _evaluate_and_gate(
@@ -941,13 +1112,14 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        input_guard.clear_abort()
         _mark_active("type_text")
-        _ensure_focused_and_assert(win, bk)
+        if focus_err := _ensure_focused_and_assert(win, bk):
+            return focus_err
         is_term = bool(TERMINAL_CLASSES.search(win.window_class))
         keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
         out: dict[str, Any] = {"ok": True}
-        if verify == "semantic":
-            out["diff"] = _semantic_verify_diff(win, prev_els)
+        out.update(_refresh_post_action_obs(win, prev_els, verify))
         return out
 
     @mcp.tool()
@@ -961,6 +1133,8 @@ def create_server(
     ) -> dict[str, Any]:
         """Press a key or key combination (e.g. ['Ctrl', 'l']). Use unfocused=True in Watch Mode to send without stealing focus."""
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"press_keys:{win.window_class}"):
+            return lock_err
         snap = perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
         decision = _evaluate_and_gate(
@@ -975,6 +1149,7 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
+        input_guard.clear_abort()
         _mark_active("press_keys")
         if unfocused and _active_mode(mode) == "watch" and hasattr(bk, "send_shortcut"):
             mods = " ".join(
@@ -987,17 +1162,18 @@ def create_server(
             bk.send_shortcut(mods, key, win.address)
             out: dict[str, Any] = {"ok": True, "unfocused": True}
         else:
-            _ensure_focused_and_assert(win, bk)
+            if focus_err := _ensure_focused_and_assert(win, bk):
+                return focus_err
             keyboard.press_keys(keys, wayland_display=wdisp)
             out = {"ok": True}
-        if verify == "semantic":
-            out["diff"] = _semantic_verify_diff(win, prev_els)
+        out.update(_refresh_post_action_obs(win, prev_els, verify))
         return out
 
     @mcp.tool()
     def execute_steps(
         window_id: str,
         steps: list[dict[str, Any]],
+        observation_id: str | None = None,
         verify: str = "semantic",
         mode: str | None = None,
         approval_id: str | None = None,
@@ -1017,6 +1193,14 @@ def create_server(
         if not steps or len(steps) > 8:
             raise ValueError("steps must contain between 1 and 8 operations")
         win, bk, wdisp = _require_window(window_id, mode)
+        if lock_err := _acquire_mode_lock(mode, label=f"execute_steps:{win.window_class}"):
+            return lock_err
+        uses_element_id = any(
+            str(s.get("op") or "").lower() in ("ui_do_action", "click") and s.get("element_id") is not None
+            for s in steps
+        )
+        if obs_err := _check_observation(win, observation_id, require_id=uses_element_id, consume=False):
+            return obs_err
         snap = perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
 
@@ -1088,17 +1272,26 @@ def create_server(
         )
         if not decision.allowed:
             return decision.model_dump()
-
+        if obs_err := _check_observation(win, observation_id, require_id=uses_element_id, consume=True):
+            return obs_err
+        input_guard.clear_abort()
         _mark_active("execute_steps")
         executed = 0
         mons = bk.list_monitors()
         is_term = bool(TERMINAL_CLASSES.search(win.window_class))
         for st in steps:
-            if gate.is_stopped():
-                return {"ok": False, "reason": "EMERGENCY_STOP_ACTIVE", "executed": executed}
+            if gate.is_stopped() or input_guard.abort_event.is_set():
+                return {
+                    "ok": False,
+                    "reason": "EMERGENCY_STOP_ACTIVE",
+                    "executed": executed,
+                    "recovery": make_recovery("EMERGENCY_STOP_ACTIVE"),
+                }
             op = str(st.get("op") or "").strip().lower()
             if op == "click":
-                _ensure_focused_and_assert(win, bk)
+                if focus_err := _ensure_focused_and_assert(win, bk):
+                    focus_err["executed"] = executed
+                    return focus_err
                 if st.get("element_id") is not None and (st.get("x") is None or st.get("y") is None):
                     el = _resolve_element(win, int(st["element_id"]))
                     cx = (el.norm_bbox[0] + el.norm_bbox[2]) / 2.0
@@ -1119,7 +1312,9 @@ def create_server(
             elif op == "ui_do_action":
                 perception.do_atspi_action(win, int(st["element_id"]), action_name=str(st.get("action", "click")))
             elif op == "type_text":
-                _ensure_focused_and_assert(win, bk)
+                if focus_err := _ensure_focused_and_assert(win, bk):
+                    focus_err["executed"] = executed
+                    return focus_err
                 keyboard.type_text(
                     str(st.get("text") or ""),
                     use_clipboard=bool(st.get("use_clipboard", False)),
@@ -1127,10 +1322,14 @@ def create_server(
                     wayland_display=wdisp,
                 )
             elif op == "press_keys":
-                _ensure_focused_and_assert(win, bk)
+                if focus_err := _ensure_focused_and_assert(win, bk):
+                    focus_err["executed"] = executed
+                    return focus_err
                 keyboard.press_keys([str(k) for k in (st.get("keys") or [])], wayland_display=wdisp)
             elif op == "scroll":
-                _ensure_focused_and_assert(win, bk)
+                if focus_err := _ensure_focused_and_assert(win, bk):
+                    focus_err["executed"] = executed
+                    return focus_err
                 lx, ly = norm_to_window_logical(float(st.get("x", 500)), float(st.get("y", 500)), win)
                 vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, mons)
                 pointer.scroll(
@@ -1157,7 +1356,7 @@ def create_server(
 
         out: dict[str, Any] = {"ok": True, "executed": executed}
         if verify == "semantic":
-            out["diff"] = _semantic_verify_diff(win, prev_els)
+            out.update(_refresh_post_action_obs(win, prev_els, "semantic"))
         elif verify == "visual":
             ts = int(time.time() * 1000)
             raw_path = gate.captures_dir / f"win_{win.stable_id}_{ts}.png"
@@ -1165,8 +1364,12 @@ def create_server(
             els = perception.inspect_ui(win)
             som_path = gate.captures_dir / f"som_{win.stable_id}_{ts}.png"
             out_path = perception.render_som(raw_path, els, som_path)
+            snap_after = perception.get_snapshot(win.stable_id)
             out["image_path"] = str(out_path)
+            out["observation_id"] = snap_after.observation_id if snap_after else ""
             out["elements"] = _format_elements(els, compact=True, limit=40)
+        else:
+            out.update(_refresh_post_action_obs(win, prev_els, "none"))
         return out
 
     # ── App-Only Tools (Registered ONLY on hosts enforcing visibility: ["app"]) ──

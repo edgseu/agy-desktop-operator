@@ -136,6 +136,7 @@ class PolicyDecision(BaseModel):
     needs_approval: bool = False
     approval_id: str | None = None
     hard_blocked: bool = False
+    recovery: dict[str, Any] | None = None
 
 
 class AuditEntry(BaseModel):

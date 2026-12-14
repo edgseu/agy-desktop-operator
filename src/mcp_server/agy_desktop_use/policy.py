@@ -24,6 +24,7 @@ from .models import (
     PolicyState,
     WindowInfo,
 )
+from .recovery import make_recovery
 
 READ_ONLY_TOOLS = {
     "desktop_control_panel",
@@ -36,6 +37,9 @@ READ_ONLY_TOOLS = {
     "wait_for_visual_change",
     "wait_for_ui",
     "notify_user",
+    "get_plan_status",
+    "begin_task",
+    "end_task",
 }
 
 SESSION_LIFECYCLE_TOOLS = {
@@ -141,8 +145,10 @@ class PolicyGate:
         runtime_dir: Path | str | None = None,
         host_kind: str = "desktop",
         mirror_legacy_status: bool | None = None,
+        on_emergency_stop: Callable[[], None] | None = None,
     ) -> None:
         self._isolated = data_dir is not None
+        self._on_emergency_stop = on_emergency_stop
         self.data_dir = Path(data_dir) if data_dir else canonical_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if runtime_dir is not None:
@@ -174,6 +180,8 @@ class PolicyGate:
             "banner_kind": "",
             "banner_text": "",
             "windows": [],
+            "plan_progress": None,
+            "task_locks": {},
         }
         self._last_ipc_nudge = 0.0
         self.state = self._load_state()
@@ -237,6 +245,8 @@ class PolicyGate:
             "banner_kind": str(self._runtime.get("banner_kind") or ""),
             "banner_text": str(self._runtime.get("banner_text") or ""),
             "windows": list(self._runtime.get("windows") or []),
+            "plan_progress": self._runtime.get("plan_progress"),
+            "task_locks": dict(self._runtime.get("task_locks") or {}),
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -285,6 +295,9 @@ class PolicyGate:
         banner_kind: str | None = None,
         banner_text: str | None = None,
         windows: list[dict[str, Any]] | None = None,
+        plan_progress: dict[str, Any] | None = None,
+        clear_plan_progress: bool = False,
+        task_locks: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             self.refresh()
@@ -308,6 +321,12 @@ class PolicyGate:
                 self._runtime["banner_text"] = banner_text
             if windows is not None:
                 self._runtime["windows"] = windows
+            if clear_plan_progress:
+                self._runtime["plan_progress"] = None
+            elif plan_progress is not None:
+                self._runtime["plan_progress"] = plan_progress
+            if task_locks is not None:
+                self._runtime["task_locks"] = task_locks
             self._runtime["server_pid"] = os.getpid()
             self._write_status_mirror(self.state)
 
@@ -388,8 +407,14 @@ class PolicyGate:
             self.state.approved_ids.clear()
             self._runtime["active_tool"] = ""
             self._runtime["active_until"] = 0.0
+            self._runtime["plan_progress"] = None
             self._save_state(self.state)
             self._approval_event.set()
+            if self._on_emergency_stop:
+                try:
+                    self._on_emergency_stop()
+                except Exception:
+                    pass
             return self.state
 
     def resume(self) -> PolicyState:
@@ -513,7 +538,11 @@ class PolicyGate:
             with self._lock:
                 self.refresh()
                 if self.is_stopped():
-                    return PolicyDecision(allowed=False, reason="EMERGENCY_STOP_ACTIVE")
+                    return PolicyDecision(
+                        allowed=False,
+                        reason="EMERGENCY_STOP_ACTIVE",
+                        recovery=make_recovery("EMERGENCY_STOP_ACTIVE"),
+                    )
 
                 # Check if approved token was issued for this exact approval + action_hash
                 now = time.time()
@@ -538,7 +567,12 @@ class PolicyGate:
                     and self.state.last_resolution.approval_id == approval_id
                     and self.state.last_resolution.decision == "denied"
                 ):
-                    return PolicyDecision(allowed=False, reason="DENIED_BY_USER", approval_id=approval_id)
+                    return PolicyDecision(
+                        allowed=False,
+                        reason="DENIED_BY_USER",
+                        approval_id=approval_id,
+                        recovery=make_recovery("DENIED_BY_USER"),
+                    )
 
                 # Check if user bumped freedom level to 3 (or 2 with window now scoped)
                 if self.state.pending_approval is None and self.state.freedom_level >= 3:
@@ -551,6 +585,7 @@ class PolicyGate:
                     reason="APPROVAL_TIMED_OUT",
                     needs_approval=True,
                     approval_id=approval_id,
+                    recovery=make_recovery("APPROVAL_TIMED_OUT", approval_id=approval_id),
                 )
 
             if on_heartbeat and (time.monotonic() - last_hb) >= 4.0:
@@ -653,7 +688,12 @@ class PolicyGate:
                 keys=keys,
                 element_name=element_name,
             ):
-                return PolicyDecision(allowed=False, reason=hard_reason, hard_blocked=True)
+                return PolicyDecision(
+                    allowed=False,
+                    reason=hard_reason,
+                    hard_blocked=True,
+                    recovery=make_recovery(hard_reason),
+                )
 
             if tool in READ_ONLY_TOOLS:
                 return PolicyDecision(allowed=True, reason="read_only_allowed")
@@ -662,15 +702,27 @@ class PolicyGate:
                 return PolicyDecision(allowed=True, reason="read_clipboard_level_0_allowed")
 
             if self.is_stopped():
-                return PolicyDecision(allowed=False, reason="EMERGENCY_STOP_ACTIVE")
+                return PolicyDecision(
+                    allowed=False,
+                    reason="EMERGENCY_STOP_ACTIVE",
+                    recovery=make_recovery("EMERGENCY_STOP_ACTIVE"),
+                )
 
             effective_mode = mode_override if mode_override in ("watch", "background") else self.state.mode
             if effective_mode == "background" and self.state.human_takeover and tool not in SESSION_LIFECYCLE_TOOLS:
-                return PolicyDecision(allowed=False, reason="HUMAN_TAKEOVER_ACTIVE")
+                return PolicyDecision(
+                    allowed=False,
+                    reason="HUMAN_TAKEOVER_ACTIVE",
+                    recovery=make_recovery("HUMAN_TAKEOVER_ACTIVE"),
+                )
 
             level = self.state.freedom_level
             if level == 0:
-                return PolicyDecision(allowed=False, reason="BLOCKED_BY_LEVEL_0_OBSERVE")
+                return PolicyDecision(
+                    allowed=False,
+                    reason="BLOCKED_BY_LEVEL_0_OBSERVE",
+                    recovery=make_recovery("BLOCKED_BY_LEVEL_0_OBSERVE"),
+                )
 
             action_hash = compute_action_hash(
                 tool=tool,
@@ -696,6 +748,7 @@ class PolicyGate:
                                 return PolicyDecision(
                                     allowed=False,
                                     reason="APPROVAL_MISMATCH: approval_id does not match this action/target",
+                                    recovery=make_recovery("APPROVAL_MISMATCH"),
                                 )
                             self.state.approved_tokens.pop(idx)
                             self._save_state(self.state)
@@ -723,6 +776,7 @@ class PolicyGate:
                     reason="NEEDS_APPROVAL",
                     needs_approval=True,
                     approval_id=new_id,
+                    recovery=make_recovery("NEEDS_APPROVAL", approval_id=new_id),
                 )
 
             if level == 2:
@@ -736,9 +790,11 @@ class PolicyGate:
                     return PolicyDecision(allowed=True, reason="level_2_clipboard_allowed")
                 if self._window_in_scope(win):
                     return PolicyDecision(allowed=True, reason="scoped_window_allowed")
+                reason = f"OUT_OF_SCOPE: window '{win.window_class if win else 'unknown'}' not in scoped_windows"
                 return PolicyDecision(
                     allowed=False,
-                    reason=f"OUT_OF_SCOPE: window '{win.window_class if win else 'unknown'}' not in scoped_windows",
+                    reason=reason,
+                    recovery=make_recovery(reason, window_id=win.stable_id if win else None),
                 )
 
             return PolicyDecision(allowed=True, reason="level_3_autonomous_allowed")
