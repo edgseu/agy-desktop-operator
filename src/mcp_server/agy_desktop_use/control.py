@@ -25,6 +25,7 @@ class ControlPlaneServer:
         on_list_windows: Callable[[], list[dict[str, Any]]] | None = None,
         on_takeover_start: Callable[[], dict[str, Any]] | None = None,
         on_takeover_stop: Callable[[], dict[str, Any]] | None = None,
+        on_cancel_plan: Callable[[str | None], dict[str, Any]] | None = None,
     ) -> None:
         self.gate = gate
         self.socket_path = gate.control_socket_path
@@ -33,6 +34,7 @@ class ControlPlaneServer:
         self._on_list_windows = on_list_windows
         self._on_takeover_start = on_takeover_start
         self._on_takeover_stop = on_takeover_stop
+        self._on_cancel_plan = on_cancel_plan
         self._sock: socket.socket | None = None
         self._stop_flag = threading.Event()
         self._thread: threading.Thread | None = None
@@ -187,6 +189,10 @@ class ControlPlaneServer:
 
         if cmd == "takeover_stop":
             res = self._on_takeover_stop() if self._on_takeover_stop else {"ok": True, "stopped": True}
+            return res
+
+        if cmd == "cancel_plan":
+            res = self._on_cancel_plan(args.get("job_id")) if self._on_cancel_plan else {"ok": True, "cancelled": False}
             return res
 
         return {"ok": False, "error": f"Unknown control command: {cmd}"}

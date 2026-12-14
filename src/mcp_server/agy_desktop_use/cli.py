@@ -52,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("preview", help="Generate fresh preview thumbnail in runtime dir")
     sub.add_parser("takeover", help="Start 1-click on-demand Take Over / Peek Window for Background Sway")
     sub.add_parser("takeover-stop", help="Stop Take Over / Peek Window and release human hold")
+    p_cancel = sub.add_parser("cancel-plan", help="Cancel a running execute_plan job")
+    p_cancel.add_argument("job_id", nargs="?", default=None)
 
     args = parser.parse_args(argv)
 
@@ -85,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         c, payload = "trust_app", {"approval_id": args.approval_id}
     elif args.command == "deny":
         c, payload = "deny", {"approval_id": args.approval_id}
+    elif args.command == "cancel-plan":
+        c, payload = "cancel_plan", {"job_id": args.job_id}
     else:
         parser.error(f"Unhandled command: {args.command}")
         return 2

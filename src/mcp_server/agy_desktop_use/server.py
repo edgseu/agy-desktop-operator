@@ -41,6 +41,7 @@ from .policy import (
     compute_action_hash,
     detect_host_kind,
 )
+from .plan_runner import PlanRunner, load_plan_file, preflight_plan
 from .recovery import make_recovery
 from .task_lock import TaskLockManager
 
@@ -111,8 +112,14 @@ def create_server(
 
     input_guard = ActiveInputRegistry()
     task_locks_holder: list[TaskLockManager] = []
+    plan_runner_holder: list[PlanRunner] = []
 
     def _on_emergency_stop() -> None:
+        if plan_runner_holder:
+            try:
+                plan_runner_holder[0].cancel_all()
+            except Exception:
+                pass
         try:
             input_guard.release_all()
         except Exception:
@@ -141,6 +148,20 @@ def create_server(
     perception = PerceptionEngine(captures_dir=gate.captures_dir)
     pointer = PointerDriver(guard=input_guard)
     keyboard = KeyboardDriver(guard=input_guard)
+
+    def _on_plan_finish(job: Any) -> None:
+        task_locks.release(job.mode, owner_pid=os.getpid())
+        gate.update_runtime(task_locks=task_locks.status())
+
+    plan_runner = PlanRunner(
+        gate=gate,
+        perception=perception,
+        pointer=pointer,
+        keyboard=keyboard,
+        input_guard=input_guard,
+        on_job_finish=_on_plan_finish,
+    )
+    plan_runner_holder.append(plan_runner)
 
     def _active_mode(mode: str | None = None) -> str:
         if mode in ("watch", "background"):
@@ -419,11 +440,16 @@ def create_server(
         on_list_windows=lambda: _safe_window_summaries(),
         on_takeover_start=_start_takeover,
         on_takeover_stop=_stop_takeover,
+        on_cancel_plan=plan_runner.cancel,
     )
     if start_control_socket:
         control_server.start()
 
     def _cleanup_on_exit() -> None:
+        try:
+            plan_runner.cancel_all()
+        except Exception:
+            pass
         try:
             input_guard.release_all()
         except Exception:
@@ -452,6 +478,7 @@ def create_server(
     mcp._agy_sway = sway  # type: ignore[attr-defined]
     mcp._agy_input_guard = input_guard  # type: ignore[attr-defined]
     mcp._agy_task_locks = task_locks  # type: ignore[attr-defined]
+    mcp._agy_plan_runner = plan_runner  # type: ignore[attr-defined]
 
     # ── MCP App Resource & Panel ──────────────────────────────────────────
 
@@ -1569,6 +1596,99 @@ def create_server(
         else:
             out.update(_refresh_post_action_obs(win, prev_els, "none"))
         return out
+
+    @mcp.tool()
+    def execute_plan(
+        window_id: str,
+        plan_path: str,
+        start_from: int = 0,
+        max_steps: int = 5000,
+        checkpoint_every: int = 50,
+        verify_final: str = "semantic",
+        stop_on_focus_loss: bool = True,
+        async_mode: str = "auto",
+        mode: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a long scripted JSON plan (up to 5000 steps) at 0 LLM tokens with pre-flight scan & auto-async jobs.
+
+        Auto-async: plans <= 50 steps (and <= 20s estimated) run inline; longer plans automatically run as a background
+        job returning `job_id`, live Omarchy HUD `%` progress, and a desktop notification on completion/stop.
+        Pass `start_from=<resume_from>` to resume an interrupted plan without replaying completed steps.
+        """
+        eff_mode = _active_mode(mode)
+        win, bk, wdisp = _require_window(window_id, eff_mode)
+        name, defaults, steps = load_plan_file(plan_path, max_steps=max_steps)
+
+        pf = preflight_plan(
+            steps,
+            win=win,
+            gate=gate,
+            perception=perception,
+            defaults=defaults,
+            start_from=start_from,
+        )
+        if not pf["ok"]:
+            dec = pf["decision"]
+            gate.audit("execute_plan", dec, win=win, details={"plan": name, "failed_step": pf["failed_step"]})
+            return {**dec.model_dump(), "failed_step": pf["failed_step"]}
+
+        if lock_err := _acquire_mode_lock(eff_mode, label=f"plan:{name}"):
+            return lock_err
+
+        step_preview = [
+            f"Plan: {name} ({pf['remaining_steps']} steps, ~{pf['estimated_seconds']}s)",
+            f"Ops: {pf['breakdown']}",
+        ]
+        if start_from > 0:
+            step_preview.append(f"Resuming from step {start_from}/{len(steps)}")
+
+        decision = _evaluate_and_gate(
+            "execute_plan",
+            win=win,
+            approval_id=approval_id,
+            action_params={
+                "plan_path": str(Path(plan_path).expanduser().resolve()),
+                "start_from": start_from,
+                "remaining_steps": pf["remaining_steps"],
+                "op_counts": pf["op_counts"],
+            },
+            steps=step_preview,
+            summary=f"Run plan '{name}' ({pf['remaining_steps']} steps, ~{pf['estimated_seconds']}s) in {win.window_class}",
+            mode=eff_mode,
+            audit_details={"plan": name, "steps": pf["remaining_steps"], "ops": pf["op_counts"]},
+        )
+        if not decision.allowed:
+            return decision.model_dump()
+
+        return plan_runner.run_plan(
+            name=name,
+            win=win,
+            bk=bk,
+            wayland_display=wdisp,
+            mode=eff_mode,
+            steps=steps,
+            defaults=defaults,
+            start_from=start_from,
+            checkpoint_every=checkpoint_every,
+            verify_final=verify_final,
+            stop_on_focus_loss=stop_on_focus_loss,
+            async_mode=async_mode,
+            estimated_seconds=float(pf["estimated_seconds"]),
+        )
+
+    @mcp.tool()
+    def get_plan_status(job_id: str | None = None) -> dict[str, Any]:
+        """Check live progress or final result of an async execute_plan job (omit job_id for latest)."""
+        info = plan_runner.get_job(job_id)
+        if not info:
+            return {"ok": False, "found": False, "reason": "PLAN_NOT_FOUND"}
+        return {"ok": True, "found": True, **info}
+
+    @mcp.tool()
+    def cancel_plan(job_id: str | None = None) -> dict[str, Any]:
+        """Cancel a running execute_plan job cleanly and release held inputs."""
+        return plan_runner.cancel(job_id)
 
     # ── App-Only Tools (Registered ONLY on hosts enforcing visibility: ["app"]) ──
 

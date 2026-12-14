@@ -1,6 +1,7 @@
 {
   "title": "Desktop Operator",
   "section.approval": "Approval Needed",
+  "section.plan": "Running Plan",
   "section.controls": "Controls",
   "section.scope": "Scoped Windows (L2)",
   "section.background": "Background Session",
@@ -43,6 +44,7 @@
   "action.takeover": "Take Over",
   "action.release": "Release",
   "action.stop_bg": "Stop Sway",
+  "action.cancel_plan": "Cancel Plan",
   "action.stop": "Emergency Stop",
   "action.resume": "Resume Operator",
   "hint.right_click": "Right-click bar pill or press Super+Shift+Esc for instant stop"

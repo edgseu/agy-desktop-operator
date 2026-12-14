@@ -28,6 +28,12 @@ BarWidget {
   property var pendingSteps: []
   property string bannerKind: ""
   property string bannerText: ""
+  property string planJobId: ""
+  property string planName: ""
+  property int planCurrent: 0
+  property int planTotal: 0
+  property int planPct: 0
+  property bool hasPlan: false
   property var scopedWindows: []
   property var windowsList: []
   property int serverPid: 0
@@ -38,7 +44,7 @@ BarWidget {
   property int previewRev: 0
   property bool pulseHigh: false
 
-  readonly property bool shouldShow: root.previewVisible || root.isStopped || root.hasPending || root.humanTakeover || root.backgroundRunning || root.isActive
+  readonly property bool shouldShow: root.previewVisible || root.isStopped || root.hasPending || root.hasPlan || root.humanTakeover || root.backgroundRunning || root.isActive
   readonly property bool isAlert: root.isStopped || root.hasPending
   readonly property bool needsLivenessCheck: !root.previewVisible && (
     ((root.isActive || root.hasPending || root.humanTakeover) && root.serverPid > 0)
@@ -108,6 +114,7 @@ BarWidget {
   function badgeText() {
     if (root.isStopped) return strings.t("badge.stop")
     if (root.hasPending) return strings.t("badge.pending")
+    if (root.hasPlan) return Commons.I18n.formatNumber(root.planPct) + "%"
     if (root.humanTakeover) return strings.t("badge.takeover")
     if (root.backgroundRunning) return strings.t("badge.background")
     return "L" + Commons.I18n.formatNumber(root.freedomLevel)
@@ -162,6 +169,12 @@ BarWidget {
     root.pendingSteps = []
     root.bannerKind = ""
     root.bannerText = ""
+    root.planJobId = ""
+    root.planName = ""
+    root.planCurrent = 0
+    root.planTotal = 0
+    root.planPct = 0
+    root.hasPlan = false
     root.serverPid = 0
     root.swayPid = 0
     root.popupOpen = false
@@ -191,6 +204,21 @@ BarWidget {
       root.activeTool = sanitizeText(d.active_tool, 40)
       root.bannerKind = sanitizeId(d.banner_kind, 24)
       root.bannerText = sanitizeText(d.banner_text, 140)
+      if (d.plan_progress && typeof d.plan_progress === "object" && d.plan_progress.total > 0) {
+        root.hasPlan = true
+        root.planJobId = sanitizeId(d.plan_progress.job_id, 32)
+        root.planName = sanitizeText(d.plan_progress.name, 48)
+        root.planCurrent = Math.max(0, Math.floor(Number(d.plan_progress.current) || 0))
+        root.planTotal = Math.max(1, Math.floor(Number(d.plan_progress.total) || 1))
+        root.planPct = Math.max(0, Math.min(100, Math.round(Number(d.plan_progress.pct) || 0)))
+      } else {
+        root.hasPlan = false
+        root.planJobId = ""
+        root.planName = ""
+        root.planCurrent = 0
+        root.planTotal = 0
+        root.planPct = 0
+      }
       root.serverPid = (typeof d.server_pid === "number" && isFinite(d.server_pid) && d.server_pid > 1)
         ? Math.floor(d.server_pid) : 0
       root.swayPid = (typeof d.sway_pid === "number" && isFinite(d.sway_pid) && d.sway_pid > 1)
@@ -566,6 +594,66 @@ BarWidget {
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             font.bold: true
+          }
+        }
+      }
+
+      // Running Plan Progress Card
+      BorderSurface {
+        visible: root.hasPlan
+        width: parent.width
+        implicitHeight: visible ? planCol.implicitHeight + Style.space(16) : 0
+        radius: Style.cornerRadius
+        color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.10)
+        borderSpec: Border.controlSpec("normal", root.popupFg, Commons.Color.accent)
+
+        Column {
+          id: planCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          PanelSectionHeader {
+            text: strings.t("section.plan")
+            foreground: Commons.Color.accent
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            elide: Text.ElideRight
+            text: (root.planName !== "" ? root.planName : root.planJobId) + " · " + String(root.planCurrent) + "/" + String(root.planTotal) + " (" + String(root.planPct) + "%)"
+            color: root.popupFg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+
+          Rectangle {
+            width: parent.width
+            height: Style.space(6)
+            radius: height / 2
+            color: Qt.rgba(root.popupFg.r, root.popupFg.g, root.popupFg.b, 0.16)
+
+            Rectangle {
+              width: parent.width * (root.planPct / 100.0)
+              height: parent.height
+              radius: parent.radius
+              color: Commons.Color.accent
+            }
+          }
+
+          Button {
+            width: parent.width
+            bordered: true
+            text: strings.t("action.cancel_plan")
+            foreground: Commons.Color.urgent
+            accent: Commons.Color.urgent
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(4)
+            onClicked: root.runCtl(["cancel-plan", root.planJobId])
           }
         }
       }

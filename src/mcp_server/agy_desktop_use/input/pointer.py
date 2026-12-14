@@ -148,3 +148,97 @@ class PointerDriver:
         finally:
             self.up(button, wayland_display=wayland_display)
         return not aborted
+
+    def open_batch(self, wayland_display: str | None = None) -> "PointerBatchSession":
+        return PointerBatchSession(self, wayland_display=wayland_display)
+
+
+class PointerBatchSession:
+    """Streams pointer commands over a single `wl-vptr --batch` Wayland connection (~1ms/step)."""
+
+    def __init__(self, driver: PointerDriver, wayland_display: str | None = None) -> None:
+        self.driver = driver
+        self.wayland_display = wayland_display
+        self._proc: subprocess.Popen[str] | None = None
+
+    def __enter__(self) -> "PointerBatchSession":
+        if Path(self.driver.binary).exists():
+            env = os.environ.copy()
+            if self.wayland_display:
+                env["WAYLAND_DISPLAY"] = self.wayland_display
+            try:
+                proc = subprocess.Popen(
+                    [self.driver.binary, "--batch"],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                if self.driver.guard:
+                    self.driver.guard.register_proc(proc)
+            except Exception:
+                self._proc = None
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin:
+                try:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        finally:
+            if self.driver.guard:
+                self.driver.guard.unregister_proc(proc)
+
+    def _send(self, line: str) -> bool:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or not proc.stdin or not proc.stdout:
+            return False
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            reply = proc.stdout.readline().strip()
+            return reply == "ok"
+        except Exception:
+            self.close()
+            return False
+
+    def move(self, x: int, y: int, ew: int, eh: int) -> None:
+        if not self._send(f"move {x} {y} {ew} {eh}"):
+            self.driver.move(x, y, ew, eh, wayland_display=self.wayland_display)
+
+    def click(self, button: str, x: int, y: int, ew: int, eh: int, double: bool = False) -> None:
+        cmd = f"click {button} {x} {y} {ew} {eh}" + (" --double" if double else "")
+        if not self._send(cmd):
+            self.driver.click(button, x, y, ew, eh, double=double, wayland_display=self.wayland_display)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, ew: int, eh: int, steps: int = 12) -> None:
+        if not self._send(f"drag {x1} {y1} {x2} {y2} {ew} {eh} --steps {steps}"):
+            self.driver.drag(x1, y1, x2, y2, ew, eh, steps=steps, wayland_display=self.wayland_display)
+
+    def scroll(self, dx: float, dy: float, x: int, y: int, ew: int, eh: int) -> None:
+        if not self._send(f"scroll {dx} {dy} {x} {y} {ew} {eh}"):
+            self.driver.scroll(dx, dy, x, y, ew, eh, wayland_display=self.wayland_display)

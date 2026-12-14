@@ -66,6 +66,90 @@ static void send_btn(struct wl_display *dpy, struct zwlr_virtual_pointer_v1 *vp,
     wl_display_roundtrip(dpy);
 }
 
+static int exec_command(struct wl_display *dpy, struct zwlr_virtual_pointer_v1 *vp,
+                        int argc, char **argv) {
+    if (argc < 1) return 2;
+    const char *cmd = argv[0];
+
+    if (strcmp(cmd, "move") == 0 && argc == 5) {
+        move_abs(dpy, vp, parse_u32(argv[1]), parse_u32(argv[2]),
+                 parse_u32(argv[3]), parse_u32(argv[4]));
+        return 0;
+    } else if (strcmp(cmd, "click") == 0 && (argc == 6 || (argc == 7 && strcmp(argv[6], "--double") == 0))) {
+        uint32_t btn;
+        if (parse_button(argv[1], &btn) != 0) return 2;
+        uint32_t x = parse_u32(argv[2]), y = parse_u32(argv[3]);
+        uint32_t ew = parse_u32(argv[4]), eh = parse_u32(argv[5]);
+        int dbl = (argc == 7);
+        move_abs(dpy, vp, x, y, ew, eh);
+        usleep(10000);
+        for (int i = 0; i < (dbl ? 2 : 1); i++) {
+            send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_PRESSED);
+            usleep(15000);
+            send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_RELEASED);
+            if (dbl && i == 0) usleep(35000);
+        }
+        return 0;
+    } else if (strcmp(cmd, "down") == 0 && argc == 2) {
+        uint32_t btn;
+        if (parse_button(argv[1], &btn) != 0) return 2;
+        send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_PRESSED);
+        return 0;
+    } else if (strcmp(cmd, "up") == 0 && argc == 2) {
+        uint32_t btn;
+        if (parse_button(argv[1], &btn) != 0) return 2;
+        send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_RELEASED);
+        return 0;
+    } else if (strcmp(cmd, "drag") == 0 && (argc == 7 || (argc == 9 && strcmp(argv[7], "--steps") == 0))) {
+        uint32_t x1 = parse_u32(argv[1]), y1 = parse_u32(argv[2]);
+        uint32_t x2 = parse_u32(argv[3]), y2 = parse_u32(argv[4]);
+        uint32_t ew = parse_u32(argv[5]), eh = parse_u32(argv[6]);
+        int steps = (argc == 9) ? atoi(argv[8]) : 12;
+        if (steps < 1) steps = 1;
+        move_abs(dpy, vp, x1, y1, ew, eh);
+        usleep(10000);
+        send_btn(dpy, vp, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        usleep(15000);
+        for (int s = 1; s <= steps; s++) {
+            uint32_t cx = (uint32_t)((int64_t)x1 + ((int64_t)x2 - (int64_t)x1) * s / steps);
+            uint32_t cy = (uint32_t)((int64_t)y1 + ((int64_t)y2 - (int64_t)y1) * s / steps);
+            move_abs(dpy, vp, cx, cy, ew, eh);
+            usleep(8000);
+        }
+        send_btn(dpy, vp, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+        return 0;
+    } else if (strcmp(cmd, "scroll") == 0 && argc == 7) {
+        double dx = strtod(argv[1], NULL);
+        double dy = strtod(argv[2], NULL);
+        uint32_t x = parse_u32(argv[3]), y = parse_u32(argv[4]);
+        uint32_t ew = parse_u32(argv[5]), eh = parse_u32(argv[6]);
+        move_abs(dpy, vp, x, y, ew, eh);
+        usleep(10000);
+        uint32_t t = now_ms();
+        if (dy != 0.0) {
+            int32_t disc_y = (int32_t)(dy > 0.0 ? (dy < 1.0 ? 1 : dy) : (dy > -1.0 ? -1 : dy));
+            zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
+            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                                  wl_fixed_from_double(dy * 15.0), disc_y);
+        }
+        if (dx != 0.0) {
+            int32_t disc_x = (int32_t)(dx > 0.0 ? (dx < 1.0 ? 1 : dx) : (dx > -1.0 ? -1 : dx));
+            zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
+            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                                  wl_fixed_from_double(dx * 15.0), disc_x);
+        }
+        zwlr_virtual_pointer_v1_frame(vp);
+        wl_display_roundtrip(dpy);
+        return 0;
+    } else if (strcmp(cmd, "sleep") == 0 && argc == 2) {
+        uint32_t ms = parse_u32(argv[1]);
+        if (ms > 10000u) ms = 10000u;
+        usleep(ms * 1000u);
+        return 0;
+    }
+    return 2;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "Usage:\n"
@@ -74,7 +158,8 @@ static void usage(void) {
         "  wl-vptr down <left|right|middle>\n"
         "  wl-vptr up <left|right|middle>\n"
         "  wl-vptr drag <x1> <y1> <x2> <y2> <extent_w> <extent_h> [--steps N]\n"
-        "  wl-vptr scroll <dx> <dy> <x> <y> <extent_w> <extent_h>\n");
+        "  wl-vptr scroll <dx> <dy> <x> <y> <extent_w> <extent_h>\n"
+        "  wl-vptr --batch   (reads one command per line from stdin over a single Wayland connection)\n");
 }
 
 int main(int argc, char **argv) {
@@ -104,79 +189,36 @@ int main(int argc, char **argv) {
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer(g_manager, NULL);
     wl_display_roundtrip(dpy);
 
-    const char *cmd = argv[1];
     int rc = 0;
-
-    if (strcmp(cmd, "move") == 0 && argc == 6) {
-        move_abs(dpy, vp, parse_u32(argv[2]), parse_u32(argv[3]),
-                 parse_u32(argv[4]), parse_u32(argv[5]));
-    } else if (strcmp(cmd, "click") == 0 && (argc == 7 || (argc == 8 && strcmp(argv[7], "--double") == 0))) {
-        uint32_t btn;
-        if (parse_button(argv[2], &btn) != 0) { usage(); rc = 2; goto cleanup; }
-        uint32_t x = parse_u32(argv[3]), y = parse_u32(argv[4]);
-        uint32_t ew = parse_u32(argv[5]), eh = parse_u32(argv[6]);
-        int dbl = (argc == 8);
-        move_abs(dpy, vp, x, y, ew, eh);
-        usleep(15000);
-        for (int i = 0; i < (dbl ? 2 : 1); i++) {
-            send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_PRESSED);
-            usleep(20000);
-            send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_RELEASED);
-            if (dbl && i == 0) usleep(40000);
+    if (strcmp(argv[1], "--batch") == 0) {
+        char line[512];
+        while (fgets(line, sizeof(line), stdin) != NULL) {
+            char *toks[16];
+            int n = 0;
+            char *save = NULL;
+            for (char *p = strtok_r(line, " \t\r\n", &save); p && n < 16;
+                 p = strtok_r(NULL, " \t\r\n", &save)) {
+                toks[n++] = p;
+            }
+            if (n == 0) continue;
+            if (strcmp(toks[0], "quit") == 0) {
+                fputs("ok\n", stdout);
+                fflush(stdout);
+                break;
+            }
+            int cmd_rc = exec_command(dpy, vp, n, toks);
+            if (cmd_rc == 0) {
+                fputs("ok\n", stdout);
+            } else {
+                fputs("err\n", stdout);
+            }
+            fflush(stdout);
         }
-    } else if (strcmp(cmd, "down") == 0 && argc == 3) {
-        uint32_t btn;
-        if (parse_button(argv[2], &btn) != 0) { usage(); rc = 2; goto cleanup; }
-        send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_PRESSED);
-    } else if (strcmp(cmd, "up") == 0 && argc == 3) {
-        uint32_t btn;
-        if (parse_button(argv[2], &btn) != 0) { usage(); rc = 2; goto cleanup; }
-        send_btn(dpy, vp, btn, WL_POINTER_BUTTON_STATE_RELEASED);
-    } else if (strcmp(cmd, "drag") == 0 && (argc == 8 || (argc == 10 && strcmp(argv[8], "--steps") == 0))) {
-        uint32_t x1 = parse_u32(argv[2]), y1 = parse_u32(argv[3]);
-        uint32_t x2 = parse_u32(argv[4]), y2 = parse_u32(argv[5]);
-        uint32_t ew = parse_u32(argv[6]), eh = parse_u32(argv[7]);
-        int steps = (argc == 10) ? atoi(argv[9]) : 12;
-        if (steps < 1) steps = 1;
-        move_abs(dpy, vp, x1, y1, ew, eh);
-        usleep(15000);
-        send_btn(dpy, vp, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-        usleep(20000);
-        for (int s = 1; s <= steps; s++) {
-            uint32_t cx = (uint32_t)((int64_t)x1 + ((int64_t)x2 - (int64_t)x1) * s / steps);
-            uint32_t cy = (uint32_t)((int64_t)y1 + ((int64_t)y2 - (int64_t)y1) * s / steps);
-            move_abs(dpy, vp, cx, cy, ew, eh);
-            usleep(12000);
-        }
-        send_btn(dpy, vp, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
-    } else if (strcmp(cmd, "scroll") == 0 && argc == 8) {
-        double dx = strtod(argv[2], NULL);
-        double dy = strtod(argv[3], NULL);
-        uint32_t x = parse_u32(argv[4]), y = parse_u32(argv[5]);
-        uint32_t ew = parse_u32(argv[6]), eh = parse_u32(argv[7]);
-        move_abs(dpy, vp, x, y, ew, eh);
-        usleep(15000);
-        uint32_t t = now_ms();
-        if (dy != 0.0) {
-            int32_t disc_y = (int32_t)(dy > 0.0 ? (dy < 1.0 ? 1 : dy) : (dy > -1.0 ? -1 : dy));
-            zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
-            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                                                  wl_fixed_from_double(dy * 15.0), disc_y);
-        }
-        if (dx != 0.0) {
-            int32_t disc_x = (int32_t)(dx > 0.0 ? (dx < 1.0 ? 1 : dx) : (dx > -1.0 ? -1 : dx));
-            zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
-            zwlr_virtual_pointer_v1_axis_discrete(vp, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                                                  wl_fixed_from_double(dx * 15.0), disc_x);
-        }
-        zwlr_virtual_pointer_v1_frame(vp);
-        wl_display_roundtrip(dpy);
     } else {
-        usage();
-        rc = 2;
+        rc = exec_command(dpy, vp, argc - 1, argv + 1);
+        if (rc == 2) usage();
     }
 
-cleanup:
     zwlr_virtual_pointer_v1_destroy(vp);
     zwlr_virtual_pointer_manager_v1_destroy(g_manager);
     wl_registry_destroy(reg);
