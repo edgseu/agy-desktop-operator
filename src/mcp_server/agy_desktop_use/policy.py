@@ -186,6 +186,7 @@ class PolicyGate:
             "task_locks": {},
         }
         self._last_ipc_nudge = 0.0
+        self._term_buffers: dict[str, str] = {}
         self.state = self._load_state()
 
     @property
@@ -643,6 +644,52 @@ class PolicyGate:
                 return f"HARD_BLOCK: sensitive/privileged window '{field}' is permanently off-limits"
         return None
 
+    @staticmethod
+    def _keys_to_terminal_fragment(keys: list[str]) -> tuple[str, bool]:
+        """Convert a key combo into (typed_fragment, clears_line_buffer) for terminal safety scanning."""
+        low = [k.strip().lower() for k in keys if k and k.strip()]
+        if not low:
+            return "", False
+        mods = {k for k in low if k in ("ctrl", "control", "alt", "super", "meta", "shift")}
+        non_mods = [k for k in low if k not in mods]
+        if any(k in ("return", "enter", "kp_enter") for k in non_mods):
+            return "", True
+        if ("ctrl" in mods or "control" in mods) and any(k in ("c", "u", "d", "l") for k in non_mods):
+            return "", True
+        if mods - {"shift"}:
+            return "", False
+        if len(non_mods) == 1:
+            k = non_mods[0]
+            if k == "space":
+                return " ", False
+            if len(k) == 1 and k.isprintable():
+                return k, False
+        return "", False
+
+    def record_terminal_text(self, window_id: str, text: str) -> None:
+        """Update the rolling 128-char per-terminal-window keystroke buffer."""
+        if not window_id or not text:
+            return
+        with self._lock:
+            buf = self._term_buffers.get(window_id, "")
+            if "\n" in text or "\r" in text:
+                tail = re.split(r"[\r\n]+", text)[-1]
+                self._term_buffers[window_id] = tail[-128:]
+            else:
+                self._term_buffers[window_id] = (buf + text)[-128:]
+
+    def record_terminal_keys(self, window_id: str, keys: list[str]) -> None:
+        """Update or clear the rolling per-terminal-window keystroke buffer for key presses."""
+        if not window_id:
+            return
+        frag, clears = self._keys_to_terminal_fragment(keys)
+        with self._lock:
+            if clears:
+                self._term_buffers.pop(window_id, None)
+            elif frag:
+                buf = self._term_buffers.get(window_id, "")
+                self._term_buffers[window_id] = (buf + frag)[-128:]
+
     def check_hard_blocks(
         self,
         tool: str,
@@ -666,14 +713,26 @@ class PolicyGate:
         if tool == "type_text" and text:
             is_term = bool(win and TERMINAL_CLASSES.search(win.window_class))
             if is_term:
-                if PRIV_ESC_CMD_PATTERN.search(text):
-                    return "HARD_BLOCK: typing privilege escalation commands is forbidden in terminals"
-                if FILE_DELETE_CMD_PATTERN.search(text):
-                    return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
+                prev = self._term_buffers.get(win.stable_id, "") if win else ""
+                for candidate in (text, (prev + text)[-256:]):
+                    if PRIV_ESC_CMD_PATTERN.search(candidate):
+                        return "HARD_BLOCK: typing privilege escalation commands is forbidden in terminals"
+                    if FILE_DELETE_CMD_PATTERN.search(candidate):
+                        return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
 
-        if tool in ("press_keys", "hold_keys") and keys and win and FILE_MANAGER_CLASSES.search(win.window_class):
-            if any(k.strip().lower() in ("delete", "del") for k in keys):
-                return "HARD_BLOCK: Delete key is blocked inside file managers"
+        if tool in ("press_keys", "hold_keys") and keys and win:
+            if TERMINAL_CLASSES.search(win.window_class):
+                frag, _ = self._keys_to_terminal_fragment(keys)
+                if frag:
+                    prev = self._term_buffers.get(win.stable_id, "")
+                    combined = (prev + frag)[-256:]
+                    if PRIV_ESC_CMD_PATTERN.search(combined):
+                        return "HARD_BLOCK: typing privilege escalation commands is forbidden in terminals"
+                    if FILE_DELETE_CMD_PATTERN.search(combined):
+                        return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
+            if FILE_MANAGER_CLASSES.search(win.window_class):
+                if any(k.strip().lower() in ("delete", "del") for k in keys):
+                    return "HARD_BLOCK: Delete key is blocked inside file managers"
 
         if (
             tool in ("ui_do_action", "click")

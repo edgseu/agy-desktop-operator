@@ -11,14 +11,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Shell syntax check
         run: |
           bash -n install.sh uninstall.sh bin/agy-desktop bin/agy-desktop-mcp bin/agy-desktop-stop bin/agy-desktop-resume
 
+      - name: Build C99 Wayland virtual-pointer helper (wl-vptr)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev pkg-config
+          make -C src/wl_vptr clean all
+          test -x bin/wl-vptr
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -29,7 +36,7 @@ jobs:
           npm run build
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10
 
       - name: Run Python test suite
         run: |

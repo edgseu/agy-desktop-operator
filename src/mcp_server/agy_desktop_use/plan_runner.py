@@ -38,6 +38,7 @@ ALLOWED_PLAN_OPS = {
 
 INLINE_STEP_THRESHOLD = 50
 INLINE_SECONDS_THRESHOLD = 20.0
+MAX_PLAN_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap on JSON plan files
 
 
 @dataclass
@@ -83,6 +84,9 @@ def load_plan_file(plan_path: str | Path, *, max_steps: int = 5000) -> tuple[str
     p = Path(plan_path).expanduser()
     if not p.exists() or not p.is_file():
         raise ValueError(f"Plan file not found: {p}")
+    size = p.stat().st_size
+    if size > MAX_PLAN_FILE_BYTES:
+        raise ValueError(f"Plan file too large ({size} bytes; max {MAX_PLAN_FILE_BYTES} bytes)")
     raw = json.loads(p.read_text(encoding="utf-8"))
     if isinstance(raw, list):
         name = p.stem
@@ -120,6 +124,8 @@ def preflight_plan(
     op_counts: Counter[str] = Counter()
     est_ms = 0.0
     step_delay_ms = max(0.0, float((defaults or {}).get("step_delay_ms", 0)))
+    is_term = bool(TERMINAL_CLASSES.search(win.window_class))
+    term_buf = ""
 
     for idx in range(start_from, len(steps)):
         st = steps[idx]
@@ -147,13 +153,24 @@ def preflight_plan(
             est_ms += 40.0
         elif op == "type_text":
             txt = str(st.get("text") or "")
-            if reason := gate.check_hard_blocks("type_text", win=win, text=txt):
+            scan_txt = (term_buf + txt)[-256:] if is_term else txt
+            if reason := gate.check_hard_blocks("type_text", win=win, text=scan_txt):
                 return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
+            if is_term:
+                term_buf = txt.splitlines()[-1][-128:] if ("\n" in txt or "\r" in txt) else (term_buf + txt)[-128:]
             est_ms += 60.0 + len(txt) * 3.0
         elif op in ("press_keys", "hold_keys"):
             ks = [str(k) for k in (st.get("keys") or [])]
             if reason := gate.check_hard_blocks(op, win=win, keys=ks):
                 return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
+            if is_term:
+                frag, clears = PolicyGate._keys_to_terminal_fragment(ks)
+                if clears:
+                    term_buf = ""
+                elif frag:
+                    term_buf = (term_buf + frag)[-128:]
+                    if reason := gate.check_hard_blocks("type_text", win=win, text=term_buf):
+                        return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
             est_ms += float(st.get("duration_ms", 300)) if op == "hold_keys" else 50.0
         elif op == "drag":
             est_ms += 40.0 + int(st.get("steps", 12)) * 9.0
@@ -409,16 +426,20 @@ class PlanRunner:
                                 win, int(st["element_id"]), action_name=str(st.get("action", "click"))
                             )
                         elif op == "type_text":
+                            txt = str(st.get("text") or "")
                             self.keyboard.type_text(
-                                str(st.get("text") or ""),
+                                txt,
                                 use_clipboard=bool(st.get("use_clipboard", False)),
                                 is_terminal=is_term,
                                 wayland_display=wayland_display,
                             )
+                            if is_term:
+                                self.gate.record_terminal_text(win.stable_id, txt)
                         elif op == "press_keys":
-                            self.keyboard.press_keys(
-                                [str(k) for k in (st.get("keys") or [])], wayland_display=wayland_display
-                            )
+                            ks = [str(k) for k in (st.get("keys") or [])]
+                            self.keyboard.press_keys(ks, wayland_display=wayland_display)
+                            if is_term:
+                                self.gate.record_terminal_keys(win.stable_id, ks)
                         elif op == "wait_ms":
                             ms = min(10000.0, max(1.0, float(st.get("ms", 100))))
                             deadline = time.monotonic() + (ms / 1000.0)

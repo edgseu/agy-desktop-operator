@@ -1,6 +1,6 @@
 [project]
 name = "agy-desktop-use"
-version = "0.3.0"
+version = "0.3.1"
 description = "Antigravity OS & GUI Computer-Use MCP Server"
 requires-python = ">=3.12"
 dependencies = [

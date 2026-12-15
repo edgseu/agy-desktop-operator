@@ -7,13 +7,11 @@ import os
 import shlex
 import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
-from PIL import Image, ImageChops
-
 from ..models import MonitorInfo, WindowInfo
+from .base import wait_for_visual_change_via_capture
 
 
 def _lua_quote(value: str) -> str:
@@ -110,12 +108,16 @@ class HyprlandBackend:
             raise RuntimeError(f"grim -T {stable_id} failed: {res.stderr.strip()}")
         return out
 
-    def capture_output(self, monitor_name: str, out_path: Path | str) -> Path:
+    def capture_output(self, out_path: Path | str, monitor_name: str | None = None) -> Path:
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(["grim", "-o", monitor_name, str(out)], capture_output=True, text=True, timeout=10)
+        mon = monitor_name
+        if not mon:
+            mons = self.list_monitors()
+            mon = next((m.name for m in mons if m.focused), mons[0].name if mons else "eDP-1")
+        res = subprocess.run(["grim", "-o", mon, str(out)], capture_output=True, text=True, timeout=10)
         if res.returncode != 0 or not out.exists():
-            raise RuntimeError(f"grim -o {monitor_name} failed: {res.stderr.strip()}")
+            raise RuntimeError(f"grim -o {mon} failed: {res.stderr.strip()}")
         return out
 
     def focus_window(self, address: str) -> None:
@@ -176,21 +178,9 @@ class HyprlandBackend:
     def wait_for_visual_change(
         self, stable_id: str, timeout_ms: int = 5000, poll_ms: int = 250, threshold: float = 0.01
     ) -> bool:
-        with tempfile.TemporaryDirectory() as tmp:
-            p0 = Path(tmp) / "base.png"
-            p1 = Path(tmp) / "curr.png"
-            self.capture_window(stable_id, p0)
-            base = Image.open(p0).convert("RGB").resize((320, 180))
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            while time.monotonic() < deadline:
-                time.sleep(poll_ms / 1000.0)
-                self.capture_window(stable_id, p1)
-                curr = Image.open(p1).convert("RGB").resize((320, 180))
-                diff = ImageChops.difference(base, curr)
-                hist = diff.histogram()
-                # Normalized mean channel difference
-                total = sum((i % 256) * c for i, c in enumerate(hist))
-                norm = total / (320 * 180 * 3 * 255.0)
-                if norm >= threshold:
-                    return True
-        return False
+        return wait_for_visual_change_via_capture(
+            lambda p: self.capture_window(stable_id, p),
+            timeout_ms=timeout_ms,
+            poll_ms=poll_ms,
+            threshold=threshold,
+        )

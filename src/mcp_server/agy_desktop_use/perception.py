@@ -184,6 +184,7 @@ class PerceptionEngine:
         self._obs_seq = 0
         self._last_dhash: dict[str, tuple[str, str]] = {}  # window_id -> (dhash, image_path)
         self._a11y_ensured = False
+        self._atspi_timeout_configured = False
 
     def _next_observation_id(self) -> str:
         self._obs_seq += 1
@@ -323,6 +324,13 @@ class PerceptionEngine:
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
 
+        if not self._atspi_timeout_configured:
+            self._atspi_timeout_configured = True
+            try:
+                Atspi.set_timeout(800, 2000)
+            except Exception:
+                pass
+
         desktop = Atspi.get_desktop(0)
         fallback = None
         for i in range(desktop.get_child_count()):
@@ -428,7 +436,12 @@ class PerceptionEngine:
         return ""
 
     def inspect_ui(
-        self, win: WindowInfo, max_depth: int = 20, max_nodes: int = 150, max_visited: int = 2500
+        self,
+        win: WindowInfo,
+        max_depth: int = 20,
+        max_nodes: int = 150,
+        max_visited: int = 2500,
+        max_seconds: float = 2.5,
     ) -> list[UIElement]:
         self.ensure_a11y_bus_enabled()
         root_node, frame_rect, Atspi = self._get_atspi_window_root(win)
@@ -439,10 +452,17 @@ class PerceptionEngine:
         elements: list[UIElement] = []
         node_refs: dict[int, Any] = {}
         visited = 0
+        deadline = time.monotonic() + max(0.05, float(max_seconds))
 
         def walk(node, depth: int) -> None:
             nonlocal visited
-            if not node or depth > max_depth or visited >= max_visited or len(elements) >= max_nodes:
+            if (
+                not node
+                or depth > max_depth
+                or visited >= max_visited
+                or len(elements) >= max_nodes
+                or time.monotonic() >= deadline
+            ):
                 return
             visited += 1
             try:
@@ -510,6 +530,8 @@ class PerceptionEngine:
             try:
                 cc = min(node.get_child_count(), 80)
                 for i in range(cc):
+                    if time.monotonic() >= deadline:
+                        break
                     walk(node.get_child_at_index(i), depth + 1)
             except Exception:
                 pass
