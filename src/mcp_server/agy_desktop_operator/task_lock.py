@@ -89,6 +89,7 @@ class TaskLockManager:
         label: str = "",
         ttl_seconds: float = 60.0,
         wait_seconds: float = 0.0,
+        explicit: bool = False,
     ) -> dict[str, Any]:
         """Acquire or refresh the mode-specific lock; reclaims dead/expired owners automatically."""
         m = self._mode_key(mode)
@@ -105,11 +106,13 @@ class TaskLockManager:
                         if existing and existing.get("task_token")
                         else f"task-{uuid.uuid4().hex[:10]}"
                     )
+                    is_explicit = bool(explicit or (existing and existing.get("explicit")))
                     rec = {
                         "task_token": token,
                         "owner_pid": pid,
                         "host_kind": host_kind,
                         "mode": m,
+                        "explicit": is_explicit,
                         "label": (label or (existing.get("label") if existing else "") or "")[:120],
                         "acquired_at": float(existing.get("acquired_at", now)) if existing else now,
                         "expires_at": now + max(5.0, float(ttl_seconds)),
@@ -129,13 +132,22 @@ class TaskLockManager:
                 }
             time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
 
-    def release(self, mode: str, *, owner_pid: int | None = None, force: bool = False) -> dict[str, Any]:
+    def release(
+        self,
+        mode: str,
+        *,
+        owner_pid: int | None = None,
+        force: bool = False,
+        only_if_transient: bool = False,
+    ) -> dict[str, Any]:
         m = self._mode_key(mode)
         pid = os.getpid() if owner_pid is None else int(owner_pid)
         with self._locked(m):
             existing = self._read_raw(m)
             if existing is None:
                 return {"ok": True, "released": False}
+            if only_if_transient and bool(existing.get("explicit")) and not force:
+                return {"ok": True, "released": False, "preserved_explicit": True}
             if force or int(existing.get("owner_pid", 0)) == pid:
                 self._data_path(m).unlink(missing_ok=True)
                 return {"ok": True, "released": True, "mode": m}

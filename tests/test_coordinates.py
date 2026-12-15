@@ -1,13 +1,13 @@
 """Tests for HiDPI coordinate normalization."""
 
-from agy_desktop_use.input.coordinates import (
+from agy_desktop_operator.input.coordinates import (
     logical_to_physical,
     norm_to_window_logical,
     physical_to_logical,
     screen_bbox_to_window_norm,
     total_logical_extent,
 )
-from agy_desktop_use.models import MonitorInfo, WindowInfo
+from agy_desktop_operator.models import MonitorInfo, WindowInfo
 
 
 def test_edp1_hidpi_conversions() -> None:

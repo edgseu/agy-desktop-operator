@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from agy_desktop_use.perception import PerceptionEngine
-from agy_desktop_use.policy import PolicyGate, global_status_file
+from agy_desktop_operator.perception import PerceptionEngine
+from agy_desktop_operator.policy import PolicyGate, global_status_file
 
 
 def test_render_approval_crop(tmp_path: Path) -> None:
@@ -38,18 +38,21 @@ def test_global_status_mirror_updates(tmp_path: Path, monkeypatch: pytest.Monkey
     assert data["mode"] == "background"
     assert data["stopped"] is False
     assert data["server_pid"] == os.getpid()
+    # Idle by default before any activity or stop/resume (active_until == 0)
+    assert data["active_until"] == 0.0
+    assert data["background_running"] is False
 
     gate.emergency_stop()
     data = json.loads(gstatus.read_text(encoding="utf-8"))
     assert data["stopped"] is True
+    assert data["freedom_level"] == 0
 
     gate.resume()
     data = json.loads(gstatus.read_text(encoding="utf-8"))
     assert data["stopped"] is False
-
-    # Idle by default (active_until == 0)
-    assert data["active_until"] == 0.0
-    assert data["background_running"] is False
+    # Resume restores Level 1 (Approve Steps) and briefly displays the HUD pill so user is not stranded at L0
+    assert data["freedom_level"] == 1
+    assert data["active_until"] > 0.0
 
     # Active tool sets active_until > 0, server_pid, sway_pid
     gate.mark_activity("click", ttl_seconds=15.0, background_running=True, sway_pid=4242)

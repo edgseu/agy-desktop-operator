@@ -29,11 +29,13 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build MCP App UI bundle
+      - name: Build & typecheck MCP App UI bundle
         working-directory: src/ui
         run: |
-          npm install
-          npm run build
+          corepack enable
+          pnpm install --frozen-lockfile
+          npx tsc --noEmit
+          pnpm build
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v10.4.2

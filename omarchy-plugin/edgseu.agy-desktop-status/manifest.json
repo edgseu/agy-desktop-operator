@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "edgseu.agy-desktop-status",
   "name": "Desktop Operator",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "edgseu",
   "description": "On-demand Desktop Operator HUD for approvals, freedom levels, background preview/takeover, and emergency stop",
   "kinds": ["bar-widget"],

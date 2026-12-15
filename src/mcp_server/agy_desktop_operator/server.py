@@ -1,4 +1,4 @@
-"""agy-desktop-use FastMCP entrypoint (wires DesktopRuntime + modular tool groups)."""
+"""agy-desktop-operator FastMCP entrypoint (wires DesktopRuntime + modular tool groups)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def create_server(
         keyboard_driver=keyboard_driver,
     )
 
-    mcp = FastMCP("agy-desktop-use")
+    mcp = FastMCP("agy-desktop-operator")
     mcp._agy_runtime = rt  # type: ignore[attr-defined]
     mcp._agy_cleanup = rt.cleanup  # type: ignore[attr-defined]
     mcp._agy_gate = rt.gate  # type: ignore[attr-defined]
@@ -67,7 +67,7 @@ def create_server(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="agy-desktop-use MCP server")
+    parser = argparse.ArgumentParser(description="agy-desktop-operator MCP server")
     parser.add_argument(
         "--data-dir",
         default=None,

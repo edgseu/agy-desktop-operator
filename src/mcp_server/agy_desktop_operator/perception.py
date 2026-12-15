@@ -11,7 +11,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageDraw
 
@@ -314,8 +314,11 @@ class PerceptionEngine:
         self._last_dhash[window_id] = (dhash, image_path)
 
     def _prune_captures(self) -> None:
-        files = sorted(self.captures_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for old in files[self.max_captures :]:
+        pngs = sorted(self.captures_dir.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in pngs[self.max_captures :]:
+            old.unlink(missing_ok=True)
+        jpgs = sorted(self.captures_dir.glob("approval_*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in jpgs[self.max_captures :]:
             old.unlink(missing_ok=True)
 
     def _get_atspi_app(self, win: WindowInfo):
@@ -591,12 +594,15 @@ class PerceptionEngine:
         role: str | None = None,
         timeout_ms: int = 5000,
         poll_ms: int = 200,
+        stop_check: Callable[[], bool] | None = None,
     ) -> UIElement | None:
         """Poll AT-SPI2 locally (zero LLM tokens) until a matching element appears."""
         deadline = time.monotonic() + max(0.1, timeout_ms / 1000.0)
         q_text = (text or "").strip().lower()
         q_role = (role or "").strip().lower()
         while True:
+            if stop_check and stop_check():
+                return None
             elements = self.inspect_ui(win)
             for el in elements:
                 text_ok = (not q_text) or (q_text in el.name.lower()) or (q_text in el.value.lower())
@@ -732,6 +738,7 @@ class PerceptionEngine:
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
             crop.save(out_path, format="JPEG", quality=80)
+        self._prune_captures()
         return out_path
 
     def render_burst_contact_sheet(

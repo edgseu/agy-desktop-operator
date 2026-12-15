@@ -61,8 +61,6 @@ class SwayHeadlessBackend:
         self._viewer_proc: subprocess.Popen[bytes] | None = None
         self._takeover_callback: Callable[[], None] | None = None
 
-        atexit.register(self.stop)
-
     def touch(self) -> None:
         self._last_activity = time.monotonic()
 
@@ -241,7 +239,11 @@ class SwayHeadlessBackend:
         self.stop()
         raise RuntimeError("Timed out waiting for headless Sway WAYLAND_DISPLAY and SWAYSOCK")
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, only_if_owned: bool = False) -> dict[str, Any]:
+        if only_if_owned and (self._proc is None or self._proc.poll() is not None):
+            self.stop_takeover()
+            self._reaper_stop.set()
+            return {"stopped": False, "owned": False}
         self.stop_takeover()
         self._reaper_stop.set()
 
@@ -337,12 +339,9 @@ class SwayHeadlessBackend:
             self.stop_takeover()
             return {"ok": False, "error": "Timed out waiting for wayvnc socket"}
 
-        # Launch viewer on user's live Hyprland desktop
+        # Launch viewer on user's live Hyprland desktop (both wlvncc and tigervnc vncviewer accept a Unix socket path)
         viewer_name = Path(viewer_bin).name
-        if viewer_name == "wlvncc":
-            vcmd = [viewer_bin, str(self.wayvnc_sock)]
-        else:
-            vcmd = [viewer_bin, str(self.wayvnc_sock)]
+        vcmd = [viewer_bin, str(self.wayvnc_sock)]
 
         self._viewer_proc = subprocess.Popen(
             vcmd,
@@ -470,7 +469,7 @@ class SwayHeadlessBackend:
         return None
 
     def capture_window(self, window_id: str, out_path: Path | str) -> Path:
-        if not self._wayland_display:
+        if not self.is_running() or not self._wayland_display:
             raise RuntimeError("Background Sway session is not running")
         self.touch()
         out = Path(out_path)
@@ -488,7 +487,7 @@ class SwayHeadlessBackend:
         return out
 
     def capture_output(self, out_path: Path | str, monitor_name: str | None = None) -> Path:
-        if not self._wayland_display:
+        if not self.is_running() or not self._wayland_display:
             raise RuntimeError("Background Sway session is not running")
         self.touch()
         out = Path(out_path)
@@ -508,10 +507,12 @@ class SwayHeadlessBackend:
         self._swaymsg([f"[con_id={window_id}]", "focus"])
 
     def launch_app(self, command: str, args: list[str] | None = None) -> None:
-        if not self._wayland_display or not self._swaysock:
+        if not self.is_running() or not self._wayland_display or not self._swaysock:
             raise RuntimeError("Background Sway session is not running")
         self.touch()
         env = os.environ.copy()
+        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "DISPLAY"):
+            env.pop(k, None)
         env["WAYLAND_DISPLAY"] = self._wayland_display
         env["SWAYSOCK"] = self._swaysock
         env["ACCESSIBILITY_ENABLED"] = "1"
@@ -532,7 +533,7 @@ class SwayHeadlessBackend:
         )
 
     def wait_for_event(self, event_types: list[str] | None = None, timeout_ms: int = 5000) -> dict | None:
-        if not self._swaysock:
+        if not self.is_running() or not self._swaysock:
             raise RuntimeError("Background Sway session is not running")
         self.touch()
         wanted_changes: set[str] = set()
@@ -590,7 +591,12 @@ class SwayHeadlessBackend:
                     pass
 
     def wait_for_visual_change(
-        self, window_id: str, timeout_ms: int = 5000, poll_ms: int = 250, threshold: float = 0.01
+        self,
+        window_id: str,
+        timeout_ms: int = 5000,
+        poll_ms: int = 250,
+        threshold: float = 0.01,
+        stop_check: Callable[[], bool] | None = None,
     ) -> bool:
         self.touch()
         return wait_for_visual_change_via_capture(
@@ -598,4 +604,5 @@ class SwayHeadlessBackend:
             timeout_ms=timeout_ms,
             poll_ms=poll_ms,
             threshold=threshold,
+            stop_check=stop_check,
         )

@@ -55,15 +55,28 @@ BLOCKED_WINDOW_PATTERNS = re.compile(
 )
 
 # Actual terminal emulators & command launchers (NOT general code editors where users write prose/docs).
+# Matches both bare classes ("ghostty", "wezterm") and reverse-DNS Wayland app_ids ("com.mitchellh.ghostty").
 TERMINAL_CLASSES = re.compile(
-    r"^(foot|ghostty|alacritty|kitty|org\.omarchy\.herdr|wezterm|konsole|gnome-terminal|xterm|urxvt|st|walker|wofi|rofi|fuzzel|krunner)$",
+    r"(?:^|\.)(?:foot(?:client)?|ghostty|alacritty|kitty|herdr|wezterm|konsole|gnome-terminal(?:-server)?|terminal|blackbox|xterm|urxvt|st|walker|wofi|rofi|fuzzel|krunner)$",
     re.IGNORECASE,
 )
 
 FILE_MANAGER_CLASSES = re.compile(
-    r"^(folio|org\.gnome\.nautilus|nautilus|dolphin|thunar|pcmanfm|nemo|caja)$",
+    r"(?:^|\.)(?:folio|nautilus|dolphin|thunar|pcmanfm(?:-qt)?|nemo|caja)$",
     re.IGNORECASE,
 )
+
+
+def is_terminal_window(win: WindowInfo | None) -> bool:
+    if not win:
+        return False
+    return any(bool(field and TERMINAL_CLASSES.search(field)) for field in (win.window_class, win.initial_class))
+
+
+def is_file_manager_window(win: WindowInfo | None) -> bool:
+    if not win:
+        return False
+    return any(bool(field and FILE_MANAGER_CLASSES.search(field)) for field in (win.window_class, win.initial_class))
 
 PRIV_ESC_CMD_PATTERN = re.compile(
     r"(?:^|[;&|(\s])(?:/[\w/.-]+/)?(sudo|pkexec|doas|su|visudo|passwd)(?:\s|$)|(?:chmod|chown)\s+.*\s+/(?:etc|usr|bin|sbin|boot|var|lib)",
@@ -84,7 +97,17 @@ def canonical_data_dir() -> Path:
     env_dir = os.environ.get("AGY_DESKTOP_DATA_DIR")
     if env_dir:
         return Path(env_dir)
-    return Path.home() / ".local" / "share" / "agy-desktop-use"
+    target = Path.home() / ".local" / "share" / "agy-desktop-operator"
+    # Seamless one-time state migration from legacy agy-desktop-use directory if present.
+    legacy_state = Path.home() / ".local" / "share" / "agy-desktop-use" / "state.json"
+    target_state = target / "state.json"
+    if not target_state.exists() and legacy_state.exists():
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_state, target_state)
+        except Exception:
+            pass
+    return target
 
 
 def default_data_dir() -> Path:
@@ -97,7 +120,7 @@ def canonical_runtime_dir() -> Path:
         return Path(env_dir)
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        return Path(xdg) / "agy-desktop-use"
+        return Path(xdg) / "agy-desktop-operator"
     return canonical_data_dir() / "runtime"
 
 
@@ -115,7 +138,7 @@ def global_status_file(runtime_dir: Path | None = None) -> Path:
 
 
 def legacy_status_file() -> Path:
-    return Path.home() / ".local" / "share" / "agy-desktop-use" / "status.json"
+    return Path.home() / ".local" / "share" / "agy-desktop-operator" / "status.json"
 
 
 def detect_host_kind(plugin_data_hint: str | Path | None = None) -> str:
@@ -170,6 +193,8 @@ class PolicyGate:
         self.captures_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._file_lock_depth = 0
+        self._file_lock_fh: Any | None = None
         self._approval_event = threading.Event()
         self._runtime: dict[str, Any] = {
             "active_tool": "",
@@ -205,13 +230,25 @@ class PolicyGate:
 
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
-        self._state_lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._state_lock_path.open("a+", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        """Process-reentrant advisory flock protecting read-modify-write transitions on state.json."""
+        with self._lock:
+            if self._file_lock_depth == 0:
+                self._state_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fh = self._state_lock_path.open("a+", encoding="utf-8")
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                self._file_lock_fh = fh
+            self._file_lock_depth += 1
             try:
                 yield
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                self._file_lock_depth -= 1
+                if self._file_lock_depth == 0 and self._file_lock_fh is not None:
+                    fh = self._file_lock_fh
+                    self._file_lock_fh = None
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
 
     def _load_state(self) -> PolicyState:
         if self.state_path.exists():
@@ -317,6 +354,12 @@ class PolicyGate:
                     self._write_json_atomic(legacy, payload_str)
                 except Exception:
                     pass
+            hud_mirror = self.data_dir / "hud" / "status.json"
+            if hud_mirror.resolve() != primary.resolve():
+                try:
+                    self._write_json_atomic(hud_mirror, payload_str)
+                except Exception:
+                    pass
         self._nudge_omarchy_shell()
 
     def update_runtime(
@@ -380,8 +423,24 @@ class PolicyGate:
         )
 
     def mark_shutdown(self) -> None:
-        """Clear transient activity, pending approval, and background flags on server exit."""
-        with self._lock:
+        """Clear transient activity, pending approval, and background flags ONLY if owned by this server PID."""
+        with self._file_lock():
+            my_pid = os.getpid()
+            owned_status = True
+            if self.status_path.exists():
+                try:
+                    existing = json.loads(self.status_path.read_text(encoding="utf-8"))
+                    other_pid = int(existing.get("server_pid") or 0)
+                    if other_pid > 1 and other_pid != my_pid:
+                        try:
+                            os.kill(other_pid, 0)
+                            owned_status = False
+                        except OSError:
+                            owned_status = True
+                except Exception:
+                    owned_status = True
+            if not owned_status:
+                return
             try:
                 self.refresh()
             except Exception:
@@ -403,6 +462,7 @@ class PolicyGate:
                     "server_pid": 0,
                     "banner_kind": "",
                     "banner_text": "",
+                    "plan_progress": None,
                 }
             )
             self._write_status_mirror(self.state, clear_pending=True)
@@ -422,8 +482,21 @@ class PolicyGate:
             self.refresh()
             return self.state.stopped or self.stop_file.exists() or global_stop_file().exists()
 
+    def trigger_emergency_stop_callbacks(self) -> None:
+        """Abort local inputs/plans/locks when a peer process triggers STOP without rewriting state.json."""
+        self.refresh()
+        self._runtime["active_tool"] = ""
+        self._runtime["active_until"] = 0.0
+        self._runtime["plan_progress"] = None
+        self._approval_event.set()
+        if self._on_emergency_stop:
+            try:
+                self._on_emergency_stop()
+            except Exception:
+                pass
+
     def emergency_stop(self) -> PolicyState:
-        with self._lock:
+        with self._file_lock():
             self.refresh()
             self.stop_file.write_text("STOP\n", encoding="utf-8")
             if not self._isolated:
@@ -454,7 +527,7 @@ class PolicyGate:
             return self.state
 
     def resume(self) -> PolicyState:
-        with self._lock:
+        with self._file_lock():
             self.refresh()
             if self.stop_file.exists():
                 self.stop_file.unlink()
@@ -463,6 +536,10 @@ class PolicyGate:
                 gstop.unlink()
             self.state.stopped = False
             self.state.human_takeover = False
+            if self.state.freedom_level == 0:
+                self.state.freedom_level = 1
+            self._runtime["active_tool"] = "resumed"
+            self._runtime["active_until"] = time.time() + 12.0
             self._save_state(self.state)
             self._approval_event.set()
             return self.state
@@ -476,7 +553,7 @@ class PolicyGate:
         read_clipboard_level: int | None = None,
         human_takeover: bool | None = None,
     ) -> PolicyState:
-        with self._lock:
+        with self._file_lock():
             self.refresh()
             if freedom_level is not None:
                 self.state.freedom_level = max(0, min(3, int(freedom_level)))
@@ -490,22 +567,36 @@ class PolicyGate:
                 self.state.read_clipboard_level = max(0, min(1, int(read_clipboard_level)))
             if human_takeover is not None:
                 self.state.human_takeover = bool(human_takeover)
+            # Clear pending approval if the user escalated policy to auto-allow it
+            pending = self.state.pending_approval
+            if pending is not None:
+                if self.state.freedom_level >= 3:
+                    self.state.pending_approval = None
+                elif self.state.freedom_level == 2 and (
+                    self.state.mode == "background"
+                    or (pending.window_id and pending.window_id in self.state.scoped_windows)
+                    or (pending.window_class and pending.window_class in self.state.scoped_windows)
+                ):
+                    self.state.pending_approval = None
             self._save_state(self.state)
             self._approval_event.set()
             return self.state
 
-    def toggle_scope(self, scope_key: str) -> PolicyState:
-        with self._lock:
+    def toggle_scope(self, scope_key: str, alt_keys: list[str] | None = None) -> PolicyState:
+        """Toggle scope_key in scoped_windows; if any of scope_key or alt_keys is present, remove all of them."""
+        with self._file_lock():
             self.refresh()
-            if scope_key in self.state.scoped_windows:
-                self.state.scoped_windows = [w for w in self.state.scoped_windows if w != scope_key]
+            keys_to_check = {k for k in [scope_key, *(alt_keys or [])] if k}
+            if any(k in self.state.scoped_windows for k in keys_to_check):
+                self.state.scoped_windows = [w for w in self.state.scoped_windows if w not in keys_to_check]
             elif scope_key:
                 self.state.scoped_windows.append(scope_key)
             self._save_state(self.state)
+            self._approval_event.set()
             return self.state
 
     def add_scope(self, scope_key: str) -> PolicyState:
-        with self._lock:
+        with self._file_lock():
             self.refresh()
             if scope_key and scope_key not in self.state.scoped_windows:
                 self.state.scoped_windows.append(scope_key)
@@ -519,10 +610,11 @@ class PolicyGate:
         trust_app: bool = False,
     ) -> PolicyState:
         """Resolve a pending Level 1 approval (Approve, Trust App -> L2, or Deny)."""
-        with self._lock:
+        with self._file_lock():
             self.refresh()
             pending = self.state.pending_approval
             if not pending:
+                self._approval_event.set()
                 return self.state
             if approval_id and pending.approval_id != approval_id:
                 return self.state
@@ -539,11 +631,9 @@ class PolicyGate:
                 )
                 decision = "trusted_app" if trust_app else "approved"
                 if trust_app:
-                    scope_target = pending.window_id or pending.window_class
+                    scope_target = pending.window_class or pending.window_id
                     if scope_target and scope_target not in self.state.scoped_windows:
                         self.state.scoped_windows.append(scope_target)
-                    if pending.window_class and pending.window_class not in self.state.scoped_windows:
-                        self.state.scoped_windows.append(pending.window_class)
                     if self.state.freedom_level == 1:
                         self.state.freedom_level = 2
 
@@ -571,7 +661,7 @@ class PolicyGate:
         deadline = time.monotonic() + max(0.1, timeout_seconds)
         last_hb = time.monotonic()
         while True:
-            with self._lock:
+            with self._file_lock():
                 self.refresh()
                 if self.is_stopped():
                     return PolicyDecision(
@@ -610,8 +700,13 @@ class PolicyGate:
                         recovery=make_recovery("DENIED_BY_USER"),
                     )
 
-                # Check if user bumped freedom level to 3 (or 2 with window now scoped)
-                if self.state.pending_approval is None and self.state.freedom_level >= 3:
+                # Check if user bumped freedom level to 3 (or 2 with pending window now scoped)
+                if self.state.freedom_level >= 3:
+                    if self.state.pending_approval and self.state.pending_approval.approval_id == approval_id:
+                        self.state.pending_approval = None
+                        self._save_state(self.state)
+                    return PolicyDecision(allowed=True, reason="escalated_by_user", approval_id=approval_id)
+                if self.state.freedom_level == 2 and self.state.pending_approval is None:
                     return PolicyDecision(allowed=True, reason="escalated_by_user", approval_id=approval_id)
 
             remaining = deadline - time.monotonic()
@@ -666,6 +761,13 @@ class PolicyGate:
                 return k, False
         return "", False
 
+    def get_terminal_buffer(self, window_id: str) -> str:
+        """Return the current rolling keystroke buffer for a terminal window."""
+        if not window_id:
+            return ""
+        with self._lock:
+            return self._term_buffers.get(window_id, "")
+
     def record_terminal_text(self, window_id: str, text: str) -> None:
         """Update the rolling 128-char per-terminal-window keystroke buffer."""
         if not window_id or not text:
@@ -711,8 +813,7 @@ class PolicyGate:
                 return "HARD_BLOCK: file-deletion commands are forbidden"
 
         if tool == "type_text" and text:
-            is_term = bool(win and TERMINAL_CLASSES.search(win.window_class))
-            if is_term:
+            if is_terminal_window(win):
                 prev = self._term_buffers.get(win.stable_id, "") if win else ""
                 for candidate in (text, (prev + text)[-256:]):
                     if PRIV_ESC_CMD_PATTERN.search(candidate):
@@ -721,7 +822,7 @@ class PolicyGate:
                         return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
 
         if tool in ("press_keys", "hold_keys") and keys and win:
-            if TERMINAL_CLASSES.search(win.window_class):
+            if is_terminal_window(win):
                 frag, _ = self._keys_to_terminal_fragment(keys)
                 if frag:
                     prev = self._term_buffers.get(win.stable_id, "")
@@ -730,7 +831,7 @@ class PolicyGate:
                         return "HARD_BLOCK: typing privilege escalation commands is forbidden in terminals"
                     if FILE_DELETE_CMD_PATTERN.search(combined):
                         return "HARD_BLOCK: typing file-deletion commands is forbidden in terminals"
-            if FILE_MANAGER_CLASSES.search(win.window_class):
+            if is_file_manager_window(win):
                 if any(k.strip().lower() in ("delete", "del") for k in keys):
                     return "HARD_BLOCK: Delete key is blocked inside file managers"
 
@@ -738,7 +839,7 @@ class PolicyGate:
             tool in ("ui_do_action", "click")
             and element_name
             and win
-            and FILE_MANAGER_CLASSES.search(win.window_class)
+            and is_file_manager_window(win)
         ):
             if DELETE_UI_NAME_PATTERN.search(element_name):
                 return f"HARD_BLOCK: delete/trash UI action '{element_name}' is blocked in file managers"
@@ -752,6 +853,71 @@ class PolicyGate:
             win.stable_id in self.state.scoped_windows
             or win.window_class in self.state.scoped_windows
             or win.address in self.state.scoped_windows
+        )
+
+    def _command_in_scope(self, command: str | None) -> bool:
+        if not command or not self.state.scoped_windows:
+            return False
+        raw = command.strip()
+        if not raw:
+            return False
+        base = Path(raw.split()[0]).name.lower()
+        for sc in self.state.scoped_windows:
+            low = sc.strip().lower()
+            if not low:
+                continue
+            if low == base or low == raw.lower() or low.endswith(f".{base}"):
+                return True
+        return False
+
+    def _issue_or_spend_approval(
+        self,
+        *,
+        tool: str,
+        win: WindowInfo | None,
+        approval_id: str | None,
+        action_hash: str,
+        summary: str,
+        preview_path: str | None,
+        steps: list[str] | None,
+    ) -> PolicyDecision:
+        now = time.time()
+        if approval_id:
+            for idx, tok in enumerate(self.state.approved_tokens):
+                if tok.approval_id == approval_id and tok.expires_at > now:
+                    if tok.action_hash != action_hash:
+                        return PolicyDecision(
+                            allowed=False,
+                            reason="APPROVAL_MISMATCH: approval_id does not match this action/target",
+                            recovery=make_recovery("APPROVAL_MISMATCH"),
+                        )
+                    self.state.approved_tokens.pop(idx)
+                    self._save_state(self.state)
+                    return PolicyDecision(
+                        allowed=True, reason="approved_by_user", approval_id=approval_id
+                    )
+
+        new_id = str(uuid.uuid4())[:8]
+        self.state.pending_approval = PendingApproval(
+            approval_id=new_id,
+            action=tool,
+            window_id=win.stable_id if win else "",
+            window_class=win.window_class if win else "",
+            window_title=win.title[:60] if win else "",
+            summary=summary or f"{tool} on {win.window_class if win else 'desktop'}",
+            action_hash=action_hash,
+            preview_path=preview_path,
+            steps=list(steps or []),
+            created_at=datetime.now(timezone.utc).isoformat(),
+            expires_at=now + APPROVAL_TTL_SECONDS,
+        )
+        self._save_state(self.state)
+        return PolicyDecision(
+            allowed=False,
+            reason="NEEDS_APPROVAL",
+            needs_approval=True,
+            approval_id=new_id,
+            recovery=make_recovery("NEEDS_APPROVAL", approval_id=new_id),
         )
 
     def evaluate(
@@ -770,7 +936,7 @@ class PolicyGate:
         element_name: str | None = None,
         mode_override: str | None = None,
     ) -> PolicyDecision:
-        with self._lock:
+        with self._file_lock():
             self.refresh()
 
             if hard_reason := self.check_hard_blocks(
@@ -834,43 +1000,14 @@ class PolicyGate:
             )
 
             if level == 1:
-                now = time.time()
-                if approval_id:
-                    for idx, tok in enumerate(self.state.approved_tokens):
-                        if tok.approval_id == approval_id and tok.expires_at > now:
-                            if tok.action_hash != action_hash:
-                                return PolicyDecision(
-                                    allowed=False,
-                                    reason="APPROVAL_MISMATCH: approval_id does not match this action/target",
-                                    recovery=make_recovery("APPROVAL_MISMATCH"),
-                                )
-                            self.state.approved_tokens.pop(idx)
-                            self._save_state(self.state)
-                            return PolicyDecision(
-                                allowed=True, reason="approved_by_user", approval_id=approval_id
-                            )
-
-                new_id = str(uuid.uuid4())[:8]
-                self.state.pending_approval = PendingApproval(
-                    approval_id=new_id,
-                    action=tool,
-                    window_id=win.stable_id if win else "",
-                    window_class=win.window_class if win else "",
-                    window_title=win.title[:60] if win else "",
-                    summary=summary or f"{tool} on {win.window_class if win else 'desktop'}",
+                return self._issue_or_spend_approval(
+                    tool=tool,
+                    win=win,
+                    approval_id=approval_id,
                     action_hash=action_hash,
+                    summary=summary,
                     preview_path=preview_path,
-                    steps=list(steps or []),
-                    created_at=datetime.now(timezone.utc).isoformat(),
-                    expires_at=now + APPROVAL_TTL_SECONDS,
-                )
-                self._save_state(self.state)
-                return PolicyDecision(
-                    allowed=False,
-                    reason="NEEDS_APPROVAL",
-                    needs_approval=True,
-                    approval_id=new_id,
-                    recovery=make_recovery("NEEDS_APPROVAL", approval_id=new_id),
+                    steps=steps,
                 )
 
             if level == 2:
@@ -879,7 +1016,17 @@ class PolicyGate:
                 if tool in SESSION_LIFECYCLE_TOOLS:
                     return PolicyDecision(allowed=True, reason="level_2_session_lifecycle_allowed")
                 if tool == "launch_app":
-                    return PolicyDecision(allowed=True, reason="level_2_launch_allowed")
+                    if self._command_in_scope(command):
+                        return PolicyDecision(allowed=True, reason="level_2_scoped_launch_allowed")
+                    return self._issue_or_spend_approval(
+                        tool=tool,
+                        win=win,
+                        approval_id=approval_id,
+                        action_hash=action_hash,
+                        summary=summary or f"Launch: {command or ''}",
+                        preview_path=preview_path,
+                        steps=steps,
+                    )
                 if tool == "read_clipboard":
                     return PolicyDecision(allowed=True, reason="level_2_clipboard_allowed")
                 if self._window_in_scope(win):

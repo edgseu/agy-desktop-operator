@@ -8,10 +8,10 @@ import threading
 import time
 from pathlib import Path
 
-from agy_desktop_use.control import ControlPlaneServer, send_control_command
-from agy_desktop_use.models import WindowInfo
-from agy_desktop_use.policy import PolicyGate, compute_action_hash, detect_host_kind
-from agy_desktop_use.server import create_server
+from agy_desktop_operator.control import ControlPlaneServer, send_control_command
+from agy_desktop_operator.models import WindowInfo
+from agy_desktop_operator.policy import PolicyGate, compute_action_hash, detect_host_kind
+from agy_desktop_operator.server import create_server
 
 
 def _win(stable_id: str = "win-1", cls: str = "brave-browser", title: str = "Docs") -> WindowInfo:
@@ -110,11 +110,11 @@ def test_blocking_approval_wakes_via_control_socket_and_trust_app(tmp_path: Path
         assert res_dec.allowed is True
         assert res_dec.reason == "trusted_app_by_user"
         assert elapsed < 2.0
-        # Trust App should promote Level 1 -> Level 2 and scope the window/class
+        # Trust App should promote Level 1 -> Level 2 and scope cleanly by window_class
         st = gate.refresh()
         assert st.freedom_level == 2
-        assert "brave-7" in st.scoped_windows
         assert "brave-browser" in st.scoped_windows
+        assert "brave-7" not in st.scoped_windows
     finally:
         srv.stop()
 
@@ -136,10 +136,14 @@ def test_level2_lifecycle_and_smart_hard_blocks(tmp_path: Path) -> None:
     gate = PolicyGate(data_dir=tmp_path)
     gate.set_policy(freedom_level=2, mode="watch", scoped_windows=["brave-browser"])
 
-    # Level 2 Watch Mode must allow background session lifecycle and launch_app
+    # Level 2 Watch Mode allows background session lifecycle and scoped launch_app,
+    # while requiring Level 1 approval for unscoped apps.
     assert gate.evaluate("start_background_session").allowed is True
     assert gate.evaluate("stop_background_session").allowed is True
-    assert gate.evaluate("launch_app", command="easyeffects").allowed is True
+    assert gate.evaluate("launch_app", command="brave-browser").allowed is True
+    unscoped_launch = gate.evaluate("launch_app", command="easyeffects")
+    assert unscoped_launch.allowed is False
+    assert unscoped_launch.needs_approval is True
 
     # Prose mentioning sudo or rm in browser/editor must NOT be blocked
     browser = _win(cls="brave-browser", title="Notes")

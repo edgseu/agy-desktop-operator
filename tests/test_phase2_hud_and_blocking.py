@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from agy_desktop_use.control import send_control_command
-from agy_desktop_use.input.keyboard import KeyboardDriver
-from agy_desktop_use.server import create_server
+from agy_desktop_operator.control import send_control_command
+from agy_desktop_operator.input.keyboard import KeyboardDriver
+from agy_desktop_operator.server import create_server
 
 
 def test_blocking_approval_through_mcp_tool_approve_and_deny(tmp_path: Path) -> None:

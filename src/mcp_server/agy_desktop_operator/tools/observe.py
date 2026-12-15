@@ -12,6 +12,7 @@ from fastmcp import Context, FastMCP
 from ..models import PolicyDecision
 from ..notify import notify_user_event
 from ..perception import compute_semantic_diff, image_dhash
+from ..recovery import make_recovery
 from ..runtime import DesktopRuntime, format_elements
 
 
@@ -46,6 +47,7 @@ def register_observe_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
             label=label,
             ttl_seconds=90.0,
             wait_seconds=wait_seconds,
+            explicit=True,
         )
         if res.get("ok"):
             rt.input_guard.clear_abort()
@@ -160,7 +162,8 @@ def register_observe_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         if skip_if_unchanged and region is None and prev_hash and prev_hash[0] == dhash and Path(prev_hash[1]).exists():
             raw_path.unlink(missing_ok=True)
             snap = rt.perception.get_snapshot(win.stable_id)
-            if snap and snap.consumed:
+            curr_rect = (win.x, win.y, win.width, win.height)
+            if snap and (snap.consumed or snap.window_rect != curr_rect):
                 snap = rt.perception.issue_observation(win, elements=snap.elements, node_refs=snap.node_refs)
             obs_id = snap.observation_id if snap else ""
             return {
@@ -219,9 +222,47 @@ def register_observe_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         if eff_mode == "watch":
             active = bk.get_active_window()
             if active and (reason := rt.gate.is_window_hard_blocked(active)):
-                decision = PolicyDecision(allowed=False, reason=reason, hard_blocked=True)
+                decision = PolicyDecision(
+                    allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason)
+                )
                 rt.gate.audit("capture_screen", decision, win=active)
                 return decision.model_dump()
+            # On tiling WMs (Hyprland), a hard-blocked window (e.g. password manager) may be visible
+            # alongside another focused window on the captured workspace/monitor.
+            try:
+                all_wins = bk.list_windows()
+            except Exception:
+                all_wins = []
+            target_ws = active.workspace_id if active else None
+            mon_bounds: tuple[int, int, int, int] | None = None
+            if monitor:
+                try:
+                    mons = bk.list_monitors()
+                    m = next((mm for mm in mons if mm.name == monitor), None)
+                    if m:
+                        mon_bounds = (m.x, m.y, m.x + m.logical_width, m.y + m.logical_height)
+                except Exception:
+                    mon_bounds = None
+            for w in all_wins:
+                reason = rt.gate.is_window_hard_blocked(w)
+                if not reason:
+                    continue
+                same_ws = target_ws is not None and w.workspace_id == target_ws
+                on_mon = (
+                    mon_bounds is not None
+                    and w.width > 0
+                    and w.height > 0
+                    and (w.x + w.width) > mon_bounds[0]
+                    and w.x < mon_bounds[2]
+                    and (w.y + w.height) > mon_bounds[1]
+                    and w.y < mon_bounds[3]
+                )
+                if same_ws or on_mon or (target_ws is None and mon_bounds is None):
+                    decision = PolicyDecision(
+                        allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason)
+                    )
+                    rt.gate.audit("capture_screen", decision, win=w)
+                    return decision.model_dump()
 
         decision = rt.gate.evaluate("capture_screen", mode_override=eff_mode)
         rt.gate.audit("capture_screen", decision, details={"monitor": monitor, "mode": eff_mode})
@@ -259,6 +300,10 @@ def register_observe_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Wait locally (zero LLM tokens) until a window's visual content changes."""
         win, bk, _ = rt.require_window(window_id, mode)
+        decision = rt.gate.evaluate("wait_for_visual_change", win=win)
+        rt.gate.audit("wait_for_visual_change", decision, win=win)
+        if not decision.allowed:
+            return decision.model_dump()
         changed = bk.wait_for_visual_change(win.stable_id, timeout_ms=timeout_ms)
         return {"changed": changed, "window_id": win.stable_id}
 

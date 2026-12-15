@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from agy_desktop_use.input.guard import ActiveInputRegistry
-from agy_desktop_use.models import UIElement, WindowInfo
-from agy_desktop_use.perception import PerceptionEngine
-from agy_desktop_use.policy import PolicyGate
-from agy_desktop_use.recovery import make_recovery
-from agy_desktop_use.task_lock import TaskLockManager
+from agy_desktop_operator.input.guard import ActiveInputRegistry
+from agy_desktop_operator.models import UIElement, WindowInfo
+from agy_desktop_operator.perception import PerceptionEngine
+from agy_desktop_operator.policy import PolicyGate
+from agy_desktop_operator.recovery import make_recovery
+from agy_desktop_operator.task_lock import TaskLockManager
 
 
 def _win(stable_id: str = "w1", x: int = 0, y: int = 0, w: int = 1000, h: int = 700) -> WindowInfo:

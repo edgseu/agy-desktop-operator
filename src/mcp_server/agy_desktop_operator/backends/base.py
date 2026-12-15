@@ -34,6 +34,7 @@ def wait_for_visual_change_via_capture(
     timeout_ms: int = 5000,
     poll_ms: int = 250,
     threshold: float = 0.01,
+    stop_check: Callable[[], bool] | None = None,
 ) -> bool:
     """Poll a window capture locally (0 LLM tokens) until normalized pixel diff >= threshold."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -44,7 +45,11 @@ def wait_for_visual_change_via_capture(
             base = im0.convert("RGB").resize((320, 180))
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
-            time.sleep(poll_ms / 1000.0)
+            if stop_check and stop_check():
+                return False
+            time.sleep(min(poll_ms / 1000.0, max(0.02, deadline - time.monotonic())))
+            if stop_check and stop_check():
+                return False
             capture_fn(p1)
             with Image.open(p1) as im1:
                 curr = im1.convert("RGB").resize((320, 180))

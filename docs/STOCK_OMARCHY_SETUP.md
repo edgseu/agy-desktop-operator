@@ -1,6 +1,6 @@
 # Stock Omarchy Setup & Configuration Guide
 
-This guide documents **every package and system configuration change** required to run `agy-desktop-use` cleanly on a stock Omarchy installation with **Antigravity Desktop** (and **Antigravity CLI**).
+This guide documents **every package and system configuration change** required to run `agy-desktop-operator` cleanly on a stock Omarchy installation with **Antigravity Desktop** (and **Antigravity CLI**).
 
 If you prefer automation, `./install.sh` performs all non-root steps below idempotently. This document explains every change in detail so you can inspect or apply them manually.
 
@@ -76,10 +76,10 @@ Stock Omarchy includes `~/.local/bin` on `PATH` via `~/.config/uwsm/env.d/10-loc
 
 ```bash
 mkdir -p ~/.local/bin
-ln -sf ~/Projects/agy-desktop-use/bin/agy-desktop        ~/.local/bin/agy-desktop
-ln -sf ~/Projects/agy-desktop-use/bin/agy-desktop-mcp    ~/.local/bin/agy-desktop-mcp
-ln -sf ~/Projects/agy-desktop-use/bin/agy-desktop-stop   ~/.local/bin/agy-desktop-stop
-ln -sf ~/Projects/agy-desktop-use/bin/agy-desktop-resume ~/.local/bin/agy-desktop-resume
+ln -sf ~/Projects/agy-desktop-operator/bin/agy-desktop        ~/.local/bin/agy-desktop
+ln -sf ~/Projects/agy-desktop-operator/bin/agy-desktop-mcp    ~/.local/bin/agy-desktop-mcp
+ln -sf ~/Projects/agy-desktop-operator/bin/agy-desktop-stop   ~/.local/bin/agy-desktop-stop
+ln -sf ~/Projects/agy-desktop-operator/bin/agy-desktop-resume ~/.local/bin/agy-desktop-resume
 ```
 
 ### 2.3 Hyprland Global Emergency-Stop Keybind (`~/.config/hypr/bindings.lua`)
@@ -87,11 +87,11 @@ ln -sf ~/Projects/agy-desktop-use/bin/agy-desktop-resume ~/.local/bin/agy-deskto
 Append [`config/hypr/bindings.snippet.lua`](../config/hypr/bindings.snippet.lua) to `~/.config/hypr/bindings.lua`:
 
 ```lua
--- Emergency stop for agy-desktop-use agent (SUPER + SHIFT + ESCAPE)
-o.bind("SUPER + SHIFT + ESCAPE", "Emergency stop desktop-use agent", "agy-desktop-stop")
+-- Emergency stop for agy-desktop-operator agent (SUPER + SHIFT + ESCAPE)
+o.bind("SUPER + SHIFT + ESCAPE", "Emergency stop desktop-operator agent", "agy-desktop-stop")
 ```
 
-This writes `~/.local/share/agy-desktop-use/STOP`, drops Freedom Level to `0`, aborts any pending approval, notifies you, and updates the Omarchy bar HUD within <50 ms.
+This latches `~/.local/share/agy-desktop-operator/STOP` in `<1 ms`, drops Freedom Level to `0`, aborts any pending approval/plan, releases held inputs across all live MCP servers, notifies you, and updates the Omarchy bar HUD within <50 ms.
 
 ### 2.4 Antigravity Plugin Discovery (`~/.gemini/config/plugins/desktop-use`)
 
@@ -99,7 +99,7 @@ Antigravity Desktop and Antigravity CLI both load local plugins from `~/.gemini/
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
-ln -sfn ~/Projects/agy-desktop-use/plugin ~/.gemini/config/plugins/desktop-use
+ln -sfn ~/Projects/agy-desktop-operator/plugin ~/.gemini/config/plugins/desktop-use
 ```
 
 The plugin bundle provides:
@@ -114,16 +114,18 @@ Copy the Quickshell widget into Omarchy's user plugin folder, validate it, place
 
 ```bash
 mkdir -p ~/.config/omarchy/plugins/edgseu.agy-desktop-status/i18n
-cp ~/Projects/agy-desktop-use/omarchy-plugin/edgseu.agy-desktop-status/manifest.json \
-   ~/Projects/agy-desktop-use/omarchy-plugin/edgseu.agy-desktop-status/BarWidget.qml \
+cp ~/Projects/agy-desktop-operator/omarchy-plugin/edgseu.agy-desktop-status/manifest.json \
+   ~/Projects/agy-desktop-operator/omarchy-plugin/edgseu.agy-desktop-status/BarWidget.qml \
    ~/.config/omarchy/plugins/edgseu.agy-desktop-status/
-cp ~/Projects/agy-desktop-use/omarchy-plugin/edgseu.agy-desktop-status/i18n/en.json \
+cp ~/Projects/agy-desktop-operator/omarchy-plugin/edgseu.agy-desktop-status/i18n/en.json \
    ~/.config/omarchy/plugins/edgseu.agy-desktop-status/i18n/
 
 omarchy plugin validate ~/.config/omarchy/plugins/edgseu.agy-desktop-status
 omarchy bar put edgseu.agy-desktop-status --section right
 omarchy-restart-shell
 ```
+
+*(Developers can also run `./install.sh --link-bar` to symlink the HUD directory directly to this repo.)*
 
 This adds `"id": "edgseu.agy-desktop-status"` to `~/.config/omarchy/shell.json` under `bar.layout.right`. When idle, the widget collapses to `0 px` width with zero active timers.
 
@@ -142,7 +144,7 @@ uv venv --system-site-packages src/mcp_server/.venv
 uv sync --project src/mcp_server --extra dev
 
 # 3. Single-file Antigravity MCP App UI bundle (< 1 MiB)
-(cd src/ui && npm install && npm run build)
+(cd src/ui && pnpm install --frozen-lockfile && pnpm build)
 ```
 
 ---
@@ -152,7 +154,7 @@ uv sync --project src/mcp_server --extra dev
 Run these checks after installation and restarting Antigravity Desktop + `omarchy-restart-shell`:
 
 ```bash
-# 1. All 33 hermetic tests pass
+# 1. All hermetic tests pass
 uv run --project src/mcp_server pytest -v
 
 # 2. CLI resolves cleanly via ~/.local/bin

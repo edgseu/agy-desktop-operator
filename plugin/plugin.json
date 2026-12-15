@@ -1,7 +1,7 @@
 {
   "name": "desktop-use",
-  "displayName": "Desktop Use",
-  "version": "0.3.1",
+  "displayName": "Desktop Operator",
+  "version": "0.4.0",
   "logo": "assets/logo.svg",
   "description": "See and operate Linux desktop GUI apps (Watch Mode on Hyprland or Background Mode on Headless Sway) with Omarchy HUD approvals, token-lean perception, and hard safety rails.",
   "suggestedPrompts": [

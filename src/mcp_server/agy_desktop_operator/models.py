@@ -1,4 +1,4 @@
-"""Data models for agy-desktop-use v0.2."""
+"""Data models for agy-desktop-operator."""
 
 from __future__ import annotations
 

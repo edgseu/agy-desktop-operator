@@ -1,2 +1,2 @@
--- Emergency stop for agy-desktop-use agent (SUPER + SHIFT + ESCAPE)
-o.bind("SUPER + SHIFT + ESCAPE", "Emergency stop desktop-use agent", "agy-desktop-stop")
+-- Emergency stop for agy-desktop-operator agent (SUPER + SHIFT + ESCAPE)
+o.bind("SUPER + SHIFT + ESCAPE", "Emergency stop desktop-operator agent", "agy-desktop-stop")

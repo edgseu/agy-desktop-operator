@@ -43,19 +43,21 @@ BarWidget {
   property string bgPreviewUrl: ""
   property int previewRev: 0
   property bool pulseHigh: false
+  property var ctlQueue: []
+  property string lastStatusRaw: ""
 
   readonly property bool shouldShow: root.previewVisible || root.popupOpen || root.isStopped || root.hasPending || root.hasPlan || root.humanTakeover || root.backgroundRunning || root.isActive
   readonly property bool isAlert: root.isStopped || root.hasPending
   readonly property bool needsLivenessCheck: !root.previewVisible && (
-    ((root.isActive || root.hasPending || root.humanTakeover) && root.serverPid > 0)
+    ((root.isActive || root.hasPending || root.hasPlan || root.humanTakeover) && root.serverPid > 0)
     || (root.backgroundRunning && (root.swayPid > 0 || root.serverPid > 0))
   )
   readonly property bool isVertical: root.bar ? root.bar.vertical : false
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || "") !== ""
-    ? (Quickshell.env("XDG_RUNTIME_DIR") + "/agy-desktop-use")
-    : (root.homeDir + "/.local/share/agy-desktop-use")
-  readonly property string dataDir: root.homeDir + "/.local/share/agy-desktop-use"
+    ? (Quickshell.env("XDG_RUNTIME_DIR") + "/agy-desktop-operator")
+    : (root.homeDir + "/.local/share/agy-desktop-operator")
+  readonly property string dataDir: root.homeDir + "/.local/share/agy-desktop-operator"
   readonly property color popupFg: Commons.Color.popups.text
   readonly property color stateAccent: root.isAlert
     ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
@@ -144,12 +146,22 @@ BarWidget {
 
   function runCtl(args) {
     if (root.previewVisible) return
+    var q = root.ctlQueue.slice()
+    q.push(args)
+    root.ctlQueue = q
+    root.drainCtlQueue()
+  }
+
+  function drainCtlQueue() {
+    if (root.previewVisible || ctlProc.running || root.ctlQueue.length === 0) return
+    var q = root.ctlQueue.slice()
+    var nextArgs = q.shift()
+    root.ctlQueue = q
     var cmd = [root.homeDir + "/.local/bin/agy-desktop", "--quiet"]
-    for (var i = 0; i < args.length; i++) {
-      cmd.push(String(args[i]))
+    for (var i = 0; i < nextArgs.length; i++) {
+      cmd.push(String(nextArgs[i]))
     }
     ctlProc.command = cmd
-    ctlProc.running = false
     ctlProc.running = true
   }
 
@@ -253,7 +265,7 @@ BarWidget {
 
       if (Array.isArray(d.windows)) {
         var wl = []
-        for (var wi = 0; wi < Math.min(d.windows.length, 6); wi++) {
+        for (var wi = 0; wi < Math.min(d.windows.length, 12); wi++) {
           var item = d.windows[wi]
           if (item && typeof item === "object") {
             wl.push({
@@ -336,6 +348,11 @@ BarWidget {
 
   Process {
     id: ctlProc
+    onRunningChanged: {
+      if (!running && root.ctlQueue.length > 0) {
+        Qt.callLater(function() { root.drainCtlQueue() })
+      }
+    }
     stdout: StdioCollector {
       onStreamFinished: {
         var txt = String(text || "").trim()
@@ -365,6 +382,12 @@ BarWidget {
           activeExpiry.stop()
           root.isActive = false
           root.hasPending = false
+          root.hasPlan = false
+          root.planJobId = ""
+          root.planName = ""
+          root.planCurrent = 0
+          root.planTotal = 0
+          root.planPct = 0
           root.humanTakeover = false
           root.activeTool = ""
           root.serverPid = 0
@@ -383,8 +406,15 @@ BarWidget {
 
   function reloadStatus() {
     if (root.previewVisible) return
-    statusReader.reload()
-    root.parseStatus(statusReader.text())
+    hudStatusReader.reload()
+    var raw = hudStatusReader.text()
+    if (!raw || !raw.trim()) {
+      statusReader.reload()
+      raw = statusReader.text()
+    }
+    if (raw === root.lastStatusRaw && raw && raw.trim()) return
+    root.lastStatusRaw = raw || ""
+    root.parseStatus(raw)
   }
 
   Component.onCompleted: Qt.callLater(function() { root.reloadStatus() })
@@ -400,7 +430,15 @@ BarWidget {
     }
   }
 
-  // Synchronous reader (immune to FileView's async reload race on atomic rename).
+  // Synchronous readers (immune to FileView's async reload race on atomic rename).
+  FileView {
+    id: hudStatusReader
+    path: root.dataDir + "/hud/status.json"
+    printErrors: false
+    preload: false
+    blockAllReads: true
+  }
+
   FileView {
     id: statusReader
     path: root.dataDir + "/status.json"
@@ -409,17 +447,17 @@ BarWidget {
     blockAllReads: true
   }
 
-  // Watch the persistent parent directory so we never miss creation or atomic tmp.replace().
+  // Watch the dedicated hud/ directory (avoids audit.jsonl write storms while surviving atomic renames).
   FileView {
     id: statusDirWatch
-    path: root.dataDir
+    path: root.dataDir + "/hud"
     watchChanges: true
     printErrors: false
     preload: false
     onFileChanged: root.reloadStatus()
   }
 
-  // Also watch status.json directly for in-place modifications.
+  // Also watch status.json directly for in-place modifications or legacy writers.
   FileView {
     id: statusFile
     path: root.dataDir + "/status.json"
@@ -815,7 +853,10 @@ BarWidget {
               accent: Commons.Color.accent
               horizontalPadding: Style.space(4)
               verticalPadding: Style.space(4)
-              onClicked: root.runCtl(["level", String(index)])
+              onClicked: {
+                root.runCtl(["level", String(index)])
+                if (index === 2) root.runCtl(["refresh-windows"])
+              }
             }
           }
         }
@@ -875,8 +916,12 @@ BarWidget {
             horizontalPadding: Style.space(8)
             verticalPadding: Style.space(4)
             onClicked: {
-              var key = String(modelData.stable_id || modelData.window_class || "")
-              if (key !== "") root.runCtl(["scope-toggle", key])
+              var cls = String(modelData.window_class || "")
+              var sid = String(modelData.stable_id || "")
+              var primary = cls !== "" ? cls : sid
+              var args = ["scope-toggle", primary]
+              if (sid !== "" && sid !== primary) args.push(sid)
+              if (primary !== "") root.runCtl(args)
             }
           }
         }

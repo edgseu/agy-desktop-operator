@@ -3,9 +3,9 @@
 from pathlib import Path
 from PIL import Image
 
-from agy_desktop_use.models import UIElement
-from agy_desktop_use.perception import PerceptionEngine
-from agy_desktop_use.server import create_server
+from agy_desktop_operator.models import UIElement
+from agy_desktop_operator.perception import PerceptionEngine
+from agy_desktop_operator.server import create_server
 
 
 def test_som_render_and_pruning(tmp_path: Path) -> None:

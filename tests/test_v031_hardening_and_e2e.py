@@ -13,12 +13,12 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from agy_desktop_use.backends.base import wait_for_visual_change_via_capture
-from agy_desktop_use.models import MonitorInfo, PolicyDecision, UIElement, WindowInfo
-from agy_desktop_use.perception import PerceptionEngine
-from agy_desktop_use.plan_runner import MAX_PLAN_FILE_BYTES, load_plan_file, preflight_plan
-from agy_desktop_use.policy import PolicyGate
-from agy_desktop_use.server import create_server
+from agy_desktop_operator.backends.base import wait_for_visual_change_via_capture
+from agy_desktop_operator.models import MonitorInfo, PolicyDecision, UIElement, WindowInfo
+from agy_desktop_operator.perception import PerceptionEngine
+from agy_desktop_operator.plan_runner import MAX_PLAN_FILE_BYTES, load_plan_file, preflight_plan
+from agy_desktop_operator.policy import PolicyGate
+from agy_desktop_operator.server import create_server
 
 
 class FakeDisplayBackend:
@@ -202,8 +202,8 @@ def _win(
 
 
 def test_e2e_mcp_tool_loop_with_fake_backend(tmp_path: Path) -> None:
-    ff = _win("hypr:0xff", "firefox", title="Docs", x=100, y=100, width=1000, height=800, focused=True)
-    bw = _win("hypr:0xbw", "Bitwarden", title="Vault", width=400, height=400, focused=False)
+    ff = _win("hypr:0xff", "firefox", title="Docs", x=100, y=100, width=1000, height=800, workspace_id=1, focused=True)
+    bw = _win("hypr:0xbw", "Bitwarden", title="Vault", width=400, height=400, workspace_id=2, focused=False)
     srv, bk, ptr, kbd = _make_server(tmp_path, [ff, bw])
     srv._agy_gate.set_policy(freedom_level=2, mode="watch", scoped_windows=["firefox"])
 

@@ -3,8 +3,8 @@
 from pathlib import Path
 import pytest
 
-from agy_desktop_use.models import WindowInfo
-from agy_desktop_use.policy import PolicyGate
+from agy_desktop_operator.models import WindowInfo
+from agy_desktop_operator.policy import PolicyGate
 
 
 def make_win(cls: str = "foot", title: str = "terminal", stable_id: str = "win1") -> WindowInfo:

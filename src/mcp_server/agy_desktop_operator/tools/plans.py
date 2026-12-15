@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +43,6 @@ def register_plan_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
             raise ValueError("steps must contain between 1 and 8 operations")
         eff_mode = rt.active_mode(mode)
         win, bk, wdisp = rt.require_window(window_id, eff_mode)
-        if lock_err := rt.acquire_mode_lock(eff_mode, label=f"execute_steps:{win.window_class}"):
-            return lock_err
         uses_element_id = any(
             str(s.get("op") or "").lower() in ("ui_do_action", "click") and s.get("element_id") is not None
             for s in steps
@@ -116,41 +117,47 @@ def register_plan_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=uses_element_id, consume=True):
-            return obs_err
+        if lock_err := rt.acquire_mode_lock(eff_mode, label=f"execute_steps:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=uses_element_id, consume=True):
+                return obs_err
 
-        assert rt.plan_runner is not None
-        res = rt.plan_runner.run_plan(
-            name=f"steps:{win.window_class}",
-            win=win,
-            bk=bk,
-            wayland_display=wdisp,
-            mode=eff_mode,
-            steps=steps,
-            defaults={},
-            start_from=0,
-            checkpoint_every=max(1, len(steps)),
-            verify_final=verify,
-            stop_on_focus_loss=True,
-            async_mode="inline",
-            estimated_seconds=float(pf["estimated_seconds"]),
-        )
-        out: dict[str, Any] = {
-            "ok": bool(res.get("ok")),
-            "executed": int(res.get("executed", 0)),
-        }
-        if not out["ok"]:
-            out["reason"] = res.get("reason", "PLAN_FAILED")
-            if res.get("recovery"):
-                out["recovery"] = res["recovery"]
+            assert rt.plan_runner is not None
+            res = await asyncio.to_thread(
+                rt.plan_runner.run_plan,
+                name=f"steps:{win.window_class}",
+                win=win,
+                bk=bk,
+                wayland_display=wdisp,
+                mode=eff_mode,
+                steps=steps,
+                defaults={},
+                start_from=0,
+                checkpoint_every=max(1, len(steps)),
+                verify_final=verify,
+                stop_on_focus_loss=True,
+                async_mode="inline",
+                estimated_seconds=float(pf["estimated_seconds"]),
+            )
+            out: dict[str, Any] = {
+                "ok": bool(res.get("ok")),
+                "executed": int(res.get("executed", 0)),
+            }
+            if not out["ok"]:
+                out["reason"] = res.get("reason", "PLAN_FAILED")
+                if res.get("recovery"):
+                    out["recovery"] = res["recovery"]
+                return out
+            nested = res.get("result") or {}
+            out.update(nested)
+            if verify == "visual":
+                snap_after = rt.perception.get_snapshot(win.stable_id)
+                if snap_after:
+                    out["elements"] = format_elements(snap_after.elements, compact=True, limit=40)
             return out
-        nested = res.get("result") or {}
-        out.update(nested)
-        if verify == "visual":
-            snap_after = rt.perception.get_snapshot(win.stable_id)
-            if snap_after:
-                out["elements"] = format_elements(snap_after.elements, compact=True, limit=40)
-        return out
+        finally:
+            rt.release_transient_lock(eff_mode)
 
     @mcp.tool()
     async def execute_plan(
@@ -189,15 +196,16 @@ def register_plan_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
             rt.gate.audit("execute_plan", dec, win=win, details={"plan": name, "failed_step": pf["failed_step"]})
             return {**dec.model_dump(), "failed_step": pf["failed_step"]}
 
-        if lock_err := rt.acquire_mode_lock(eff_mode, label=f"plan:{name}"):
-            return lock_err
-
         step_preview = [
             f"Plan: {name} ({pf['remaining_steps']} steps, ~{pf['estimated_seconds']}s)",
             f"Ops: {pf['breakdown']}",
         ]
         if start_from > 0:
             step_preview.append(f"Resuming from step {start_from}/{len(steps)}")
+
+        plan_sha256 = hashlib.sha256(
+            json.dumps(steps[start_from:], sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
 
         decision = await rt.evaluate_and_gate_async(
             "execute_plan",
@@ -206,6 +214,7 @@ def register_plan_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
             approval_id=approval_id,
             action_params={
                 "plan_path": str(Path(plan_path).expanduser().resolve()),
+                "plan_sha256": plan_sha256,
                 "start_from": start_from,
                 "remaining_steps": pf["remaining_steps"],
                 "op_counts": pf["op_counts"],
@@ -217,9 +226,12 @@ def register_plan_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
+        if lock_err := rt.acquire_mode_lock(eff_mode, label=f"plan:{name}"):
+            return lock_err
 
         assert rt.plan_runner is not None
-        return rt.plan_runner.run_plan(
+        return await asyncio.to_thread(
+            rt.plan_runner.run_plan,
             name=name,
             win=win,
             bk=bk,

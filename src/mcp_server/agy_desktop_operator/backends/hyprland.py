@@ -9,6 +9,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 from ..models import MonitorInfo, WindowInfo
 from .base import wait_for_visual_change_via_capture
@@ -176,11 +177,17 @@ class HyprlandBackend:
         return None
 
     def wait_for_visual_change(
-        self, stable_id: str, timeout_ms: int = 5000, poll_ms: int = 250, threshold: float = 0.01
+        self,
+        stable_id: str,
+        timeout_ms: int = 5000,
+        poll_ms: int = 250,
+        threshold: float = 0.01,
+        stop_check: Callable[[], bool] | None = None,
     ) -> bool:
         return wait_for_visual_change_via_capture(
             lambda p: self.capture_window(stable_id, p),
             timeout_ms=timeout_ms,
             poll_ms=poll_ms,
             threshold=threshold,
+            stop_check=stop_check,
         )

@@ -133,20 +133,21 @@ class PointerDriver:
         wayland_display: str | None = None,
         stop_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Move to (x, y), press & hold mouse button for duration_ms, guaranteed release even on STOP."""
+        """Move to (x, y), press & hold mouse button on ONE persistent wl-vptr session, guaranteed release on STOP."""
         dur = max(20, min(10000, int(duration_ms)))
-        self.move(x, y, extent_w, extent_h, wayland_display=wayland_display)
-        self.down(button, wayland_display=wayland_display)
         aborted = False
-        try:
-            deadline = time.monotonic() + (dur / 1000.0)
-            while time.monotonic() < deadline:
-                if (self.guard and self.guard.abort_event.is_set()) or (stop_check and stop_check()):
-                    aborted = True
-                    break
-                time.sleep(min(0.025, max(0.005, deadline - time.monotonic())))
-        finally:
-            self.up(button, wayland_display=wayland_display)
+        with self.open_batch(wayland_display=wayland_display) as batch:
+            batch.move(x, y, extent_w, extent_h)
+            batch.down(button)
+            try:
+                deadline = time.monotonic() + (dur / 1000.0)
+                while time.monotonic() < deadline:
+                    if (self.guard and self.guard.abort_event.is_set()) or (stop_check and stop_check()):
+                        aborted = True
+                        break
+                    time.sleep(min(0.025, max(0.005, deadline - time.monotonic())))
+            finally:
+                batch.up(button)
         return not aborted
 
     def open_batch(self, wayland_display: str | None = None) -> "PointerBatchSession":
@@ -162,7 +163,8 @@ class PointerBatchSession:
         self._proc: subprocess.Popen[str] | None = None
 
     def __enter__(self) -> "PointerBatchSession":
-        if Path(self.driver.binary).exists():
+        has_display = bool(self.wayland_display or os.environ.get("WAYLAND_DISPLAY"))
+        if has_display and Path(self.driver.binary).exists():
             env = os.environ.copy()
             if self.wayland_display:
                 env["WAYLAND_DISPLAY"] = self.wayland_display
@@ -229,6 +231,21 @@ class PointerBatchSession:
     def move(self, x: int, y: int, ew: int, eh: int) -> None:
         if not self._send(f"move {x} {y} {ew} {eh}"):
             self.driver.move(x, y, ew, eh, wayland_display=self.wayland_display)
+
+    def down(self, button: str) -> None:
+        if self._send(f"down {button}"):
+            if self.driver.guard:
+                self.driver.guard.mark_button_down(button, self.wayland_display)
+            return
+        self.driver.down(button, wayland_display=self.wayland_display)
+
+    def up(self, button: str) -> None:
+        try:
+            if not self._send(f"up {button}"):
+                self.driver.up(button, wayland_display=self.wayland_display)
+        finally:
+            if self.driver.guard:
+                self.driver.guard.mark_button_up(button, self.wayland_display)
 
     def click(self, button: str, x: int, y: int, ew: int, eh: int, double: bool = False) -> None:
         cmd = f"click {button} {x} {y} {ew} {eh}" + (" --double" if double else "")

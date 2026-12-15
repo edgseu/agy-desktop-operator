@@ -1,4 +1,4 @@
-"""Human-side CLI for agy-desktop-use (used by Omarchy HUD, Hyprland keybinds, and terminal users)."""
+"""Human-side CLI for agy-desktop-operator (used by Omarchy HUD, Hyprland keybinds, and terminal users)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .control import send_control_command
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agy-desktop", description="Human control plane for agy-desktop-use")
+    parser = argparse.ArgumentParser(prog="agy-desktop", description="Human control plane for agy-desktop-operator")
     parser.add_argument("--data-dir", default=None, help="Override canonical data directory")
     parser.add_argument("--runtime-dir", default=None, help="Override runtime directory")
     parser.add_argument("--quiet", action="store_true", help="Suppress desktop notifications")
@@ -35,6 +35,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_scope_toggle = sub.add_parser("scope-toggle", help="Toggle a window/class in Level 2 scoped_windows")
     p_scope_toggle.add_argument("target")
+    p_scope_toggle.add_argument("alt_targets", nargs="*")
+
+    sub.add_parser("refresh-windows", help="Refresh cached open window summaries for HUD Level 2 scoping")
 
     p_scope_set = sub.add_parser("scope-set", help="Replace Level 2 scoped_windows allowlist")
     p_scope_set.add_argument("targets", nargs="*")
@@ -65,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         "preview": ("preview", {}),
         "takeover": ("takeover_start", {}),
         "takeover-stop": ("takeover_stop", {}),
+        "refresh-windows": ("refresh_windows", {}),
     }
 
     if args.command in cmd_map:
@@ -78,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "clipboard-level":
         c, payload = "set_policy", {"read_clipboard_level": args.value}
     elif args.command == "scope-toggle":
-        c, payload = "toggle_scope", {"scope": args.target}
+        c, payload = "toggle_scope", {"scope": args.target, "alt_keys": list(args.alt_targets or [])}
     elif args.command == "scope-set":
         c, payload = "set_policy", {"scoped_windows": args.targets}
     elif args.command == "approve":

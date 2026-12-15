@@ -22,7 +22,7 @@ class ControlPlaneServer:
         *,
         on_stop_background: Callable[[], dict[str, Any]] | None = None,
         on_refresh_preview: Callable[[], dict[str, Any]] | None = None,
-        on_list_windows: Callable[[], list[dict[str, Any]]] | None = None,
+        on_refresh_windows: Callable[[], list[dict[str, Any]]] | None = None,
         on_takeover_start: Callable[[], dict[str, Any]] | None = None,
         on_takeover_stop: Callable[[], dict[str, Any]] | None = None,
         on_cancel_plan: Callable[[str | None], dict[str, Any]] | None = None,
@@ -31,7 +31,7 @@ class ControlPlaneServer:
         self.socket_path = gate.control_socket_path
         self._on_stop_background = on_stop_background
         self._on_refresh_preview = on_refresh_preview
-        self._on_list_windows = on_list_windows
+        self._on_refresh_windows = on_refresh_windows
         self._on_takeover_start = on_takeover_start
         self._on_takeover_stop = on_takeover_stop
         self._on_cancel_plan = on_cancel_plan
@@ -143,8 +143,15 @@ class ControlPlaneServer:
             return {"ok": True, "state": st.model_dump()}
 
         if cmd == "toggle_scope":
-            st = self.gate.toggle_scope(str(args.get("scope") or ""))
+            raw_alts = args.get("alt_keys")
+            alts = [str(k) for k in raw_alts] if isinstance(raw_alts, list) else None
+            st = self.gate.toggle_scope(str(args.get("scope") or ""), alt_keys=alts)
             return {"ok": True, "state": st.model_dump()}
+
+        if cmd == "refresh_windows":
+            wins = self._on_refresh_windows() if self._on_refresh_windows else []
+            self.gate.update_runtime(windows=wins)
+            return {"ok": True, "windows": wins}
 
         if cmd == "approve":
             st = self.gate.resolve_approval(
@@ -187,6 +194,15 @@ class ControlPlaneServer:
             res = self._on_takeover_stop() if self._on_takeover_stop else {"ok": True, "stopped": True}
             return res
 
+        if cmd == "wakeup":
+            self.gate.refresh()
+            self.gate.notify_wakeup()
+            return {"ok": True, "woken": True}
+
+        if cmd == "abort_inputs":
+            self.gate.trigger_emergency_stop_callbacks()
+            return {"ok": True, "aborted": True}
+
         if cmd == "cancel_plan":
             res = self._on_cancel_plan(args.get("job_id")) if self._on_cancel_plan else {"ok": True, "cancelled": False}
             return res
@@ -194,14 +210,17 @@ class ControlPlaneServer:
         return {"ok": False, "error": f"Unknown control command: {cmd}"}
 
 
-BROADCAST_CMDS = {
-    "stop",
+# Commands that mutate shared state.json ONCE on the preferred server, then wake peer servers without re-mutating.
+SINGLE_WRITER_WAKEUP_CMDS = {
     "resume",
     "set_policy",
     "toggle_scope",
     "approve",
     "trust_app",
     "deny",
+}
+
+BROADCAST_CMDS = {
     "cancel_plan",
 }
 
@@ -266,6 +285,25 @@ def _query_socket(sock_path: Path, payload_bytes: bytes, timeout: float) -> dict
     return None
 
 
+def notify_peer_sockets(
+    runtime_dir: Path,
+    cmd: str = "wakeup",
+    *,
+    exclude_pid: int | None = None,
+    timeout: float = 1.0,
+) -> int:
+    """Notify peer MCP server sockets (e.g. wakeup or abort_inputs) without mutating shared state."""
+    ex = os.getpid() if exclude_pid is None else exclude_pid
+    payload_bytes = (json.dumps({"cmd": cmd, "args": {}, "notify": False}) + "\n").encode("utf-8")
+    notified = 0
+    for pid, spath in _discover_live_sockets(runtime_dir):
+        if pid == ex:
+            continue
+        if _query_socket(spath, payload_bytes, timeout) is not None:
+            notified += 1
+    return notified
+
+
 def send_control_command(
     cmd: str,
     args: dict[str, Any] | None = None,
@@ -275,7 +313,7 @@ def send_control_command(
     notify: bool = True,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Route control commands to per-PID MCP server sockets (broadcasting policy/stop, targeting active PID for runtime)."""
+    """Route control commands to per-PID MCP server sockets (single-writer mutation + peer wakeup/abort)."""
     gate = PolicyGate(data_dir=data_dir, runtime_dir=runtime_dir)
     live = _discover_live_sockets(gate.runtime_dir)
     payload_bytes = (json.dumps({"cmd": cmd, "args": args or {}, "notify": notify}) + "\n").encode("utf-8")
@@ -292,14 +330,48 @@ def send_control_command(
     # Order sockets with preferred_pid first
     live.sort(key=lambda item: (0 if item[0] == preferred_pid and preferred_pid > 0 else 1, -item[0]))
 
-    if cmd in BROADCAST_CMDS and live:
+    if cmd == "stop" and live:
         first_resp: dict[str, Any] | None = None
-        for idx, (_pid, spath) in enumerate(live):
-            # Only trigger notification on the first server so STOP doesn't double-notify
-            pbytes = payload_bytes if idx == 0 else (json.dumps({"cmd": cmd, "args": args or {}, "notify": False}) + "\n").encode("utf-8")
-            resp = _query_socket(spath, pbytes, timeout)
-            if resp is not None and first_resp is None:
+        handled_pid: int | None = None
+        for pid, spath in live:
+            resp = _query_socket(spath, payload_bytes, timeout)
+            if resp is not None:
                 first_resp = resp
+                handled_pid = pid
+                break
+        if first_resp is not None:
+            abort_bytes = (json.dumps({"cmd": "abort_inputs", "args": {}, "notify": False}) + "\n").encode("utf-8")
+            for pid, spath in live:
+                if pid != handled_pid:
+                    _query_socket(spath, abort_bytes, min(timeout, 1.5))
+            return first_resp
+    elif cmd in SINGLE_WRITER_WAKEUP_CMDS and live:
+        first_resp = None
+        handled_pid = None
+        for pid, spath in live:
+            resp = _query_socket(spath, payload_bytes, timeout)
+            if resp is not None:
+                first_resp = resp
+                handled_pid = pid
+                break
+        if first_resp is not None:
+            wake_bytes = (json.dumps({"cmd": "wakeup", "args": {}, "notify": False}) + "\n").encode("utf-8")
+            for pid, spath in live:
+                if pid != handled_pid:
+                    _query_socket(spath, wake_bytes, min(timeout, 1.0))
+            return first_resp
+    elif cmd in BROADCAST_CMDS and live:
+        first_resp = None
+        for idx, (_pid, spath) in enumerate(live):
+            pbytes = (
+                payload_bytes
+                if idx == 0
+                else (json.dumps({"cmd": cmd, "args": args or {}, "notify": False}) + "\n").encode("utf-8")
+            )
+            resp = _query_socket(spath, pbytes, timeout)
+            if resp is not None:
+                if resp.get("cancelled") or first_resp is None:
+                    first_resp = resp
         if first_resp is not None:
             return first_resp
     elif live:

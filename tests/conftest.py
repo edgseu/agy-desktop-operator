@@ -13,3 +13,4 @@ def _isolate_desktop_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("AGY_DESKTOP_NO_NOTIFY", "1")
     monkeypatch.setenv("AGY_DESKTOP_NO_A11Y_DBUS", "1")
     monkeypatch.setenv("AGY_DESKTOP_APPROVAL_TIMEOUT", "0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)

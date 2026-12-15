@@ -9,15 +9,15 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 import pytest
 
-from agy_desktop_use.backends.sway_headless import SwayHeadlessBackend
-from agy_desktop_use.input.coordinates import (
+from agy_desktop_operator.backends.sway_headless import SwayHeadlessBackend
+from agy_desktop_operator.input.coordinates import (
     calibrate_atspi_bbox,
     logical_to_virtual_pointer,
     total_logical_bounds,
 )
-from agy_desktop_use.input.keyboard import KeyboardDriver
-from agy_desktop_use.models import MonitorInfo, UIElement, WindowInfo
-from agy_desktop_use.perception import (
+from agy_desktop_operator.input.keyboard import KeyboardDriver
+from agy_desktop_operator.models import MonitorInfo, UIElement, WindowInfo
+from agy_desktop_operator.perception import (
     PerceptionEngine,
     compute_semantic_diff,
     filter_elements,

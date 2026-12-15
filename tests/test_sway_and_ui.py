@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from agy_desktop_use.policy import PolicyGate, global_stop_file
-from agy_desktop_use.server import APP_URI, create_server
+from agy_desktop_operator.policy import PolicyGate, global_stop_file
+from agy_desktop_operator.server import APP_URI, create_server
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -35,5 +35,5 @@ def test_global_stop_file_cross_datadir(tmp_path: Path) -> None:
 def test_mcp_app_metadata_and_visibility(tmp_path: Path) -> None:
     mcp = create_server(data_dir=tmp_path)
     # FastMCP 4.x registers tools/resources; verify server builds cleanly
-    assert mcp.name == "agy-desktop-use"
+    assert mcp.name == "agy-desktop-operator"
     assert APP_URI == "ui://desktop-use/control.html"

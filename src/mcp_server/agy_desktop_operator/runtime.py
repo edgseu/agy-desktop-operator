@@ -139,7 +139,7 @@ class DesktopRuntime:
             self.gate,
             on_stop_background=self.sway.stop,
             on_refresh_preview=self.generate_preview_file,
-            on_list_windows=lambda: self.safe_window_summaries(),
+            on_refresh_windows=self.safe_window_summaries,
             on_takeover_start=self.start_takeover,
             on_takeover_stop=self.stop_takeover,
             on_cancel_plan=self.plan_runner.cancel,
@@ -171,7 +171,7 @@ class DesktopRuntime:
 
     def _on_plan_finish(self, job: Any) -> None:
         if self.task_locks:
-            self.task_locks.release(job.mode, owner_pid=os.getpid())
+            self.task_locks.release(job.mode, owner_pid=os.getpid(), only_if_transient=True)
             self.gate.update_runtime(task_locks=self.task_locks.status())
 
     def cleanup(self) -> None:
@@ -180,7 +180,7 @@ class DesktopRuntime:
             lambda: self.input_guard.release_all(),
             lambda: self.task_locks.release_all_for_pid(os.getpid()) if self.task_locks else None,
             lambda: self.control_server.stop(),
-            lambda: self.sway.stop(),
+            lambda: self.sway.stop(only_if_owned=True),
             lambda: self.gate.mark_shutdown(),
         ):
             try:
@@ -294,6 +294,7 @@ class DesktopRuntime:
         return f"data:image/jpeg;base64,{base64.b64encode(data).decode('ascii')}"
 
     def make_approval_crop(self, win: WindowInfo, bk: Any, nx: float, ny: float) -> str | None:
+        raw_path: Path | None = None
         try:
             ts = int(time.time() * 1000)
             raw_path = self.gate.captures_dir / f"raw_approval_{win.stable_id}_{ts}.png"
@@ -303,6 +304,12 @@ class DesktopRuntime:
             return str(crop_path)
         except Exception:
             return None
+        finally:
+            if raw_path is not None:
+                try:
+                    raw_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def require_window(self, window_id: str, mode: str | None = None) -> tuple[WindowInfo, Any, str | None]:
         bk, wdisp = self.backend(mode)
@@ -330,7 +337,12 @@ class DesktopRuntime:
             }
 
     def acquire_mode_lock(
-        self, mode: str | None = None, label: str = "", wait_seconds: float = 10.0
+        self,
+        mode: str | None = None,
+        label: str = "",
+        wait_seconds: float = 10.0,
+        *,
+        explicit: bool = False,
     ) -> dict[str, Any] | None:
         assert self.task_locks is not None
         eff_mode = self.active_mode(mode)
@@ -341,11 +353,20 @@ class DesktopRuntime:
             label=label,
             ttl_seconds=90.0,
             wait_seconds=wait_seconds,
+            explicit=explicit,
         )
         if not res.get("ok"):
             return res
         self.gate.update_runtime(task_locks=self.task_locks.status())
         return None
+
+    def release_transient_lock(self, mode: str | None = None) -> None:
+        if not self.task_locks:
+            return
+        eff_mode = self.active_mode(mode)
+        res = self.task_locks.release(eff_mode, owner_pid=os.getpid(), only_if_transient=True)
+        if res.get("released"):
+            self.gate.update_runtime(task_locks=self.task_locks.status())
 
     def check_observation(
         self,

@@ -106,6 +106,7 @@ static int exec_command(struct wl_display *dpy, struct zwlr_virtual_pointer_v1 *
         uint32_t ew = parse_u32(argv[5]), eh = parse_u32(argv[6]);
         int steps = (argc == 9) ? atoi(argv[8]) : 12;
         if (steps < 1) steps = 1;
+        if (steps > 200) steps = 200;
         move_abs(dpy, vp, x1, y1, ew, eh);
         usleep(10000);
         send_btn(dpy, vp, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);

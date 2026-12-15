@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from fastmcp import Context, FastMCP
 
 from ..input.coordinates import logical_to_virtual_pointer, norm_to_window_logical
 from ..input.keyboard import HYPR_MODIFIER_MAP, KEY_ALIASES, MODIFIER_MAP
-from ..policy import TERMINAL_CLASSES
+from ..policy import is_terminal_window
 from ..recovery import make_recovery
 from ..runtime import DesktopRuntime
 
@@ -94,14 +95,15 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        rt.mark_active("launch_app")
-        bk, _ = rt.backend(mode)
-        bk.launch_app(command, args=args)
-        if eff_mode == "watch" and rt.gate.refresh().freedom_level == 2:
-            base = Path(command.split()[0]).name
-            if base:
-                rt.gate.add_scope(base)
-        return {"ok": True, "command": command, "args": args or [], "mode": eff_mode}
+        if lock_err := rt.acquire_mode_lock(eff_mode, label=f"launch_app:{command}"):
+            return lock_err
+        try:
+            rt.mark_active("launch_app")
+            bk, _ = rt.backend(mode)
+            await asyncio.to_thread(bk.launch_app, command, args=args)
+            return {"ok": True, "command": command, "args": args or [], "mode": eff_mode}
+        finally:
+            rt.release_transient_lock(eff_mode)
 
     @mcp.tool()
     async def focus_window(
@@ -123,9 +125,14 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        rt.mark_active("focus_window")
-        bk.focus_window(win.address)
-        return {"ok": True, "window_id": win.stable_id}
+        if lock_err := rt.acquire_mode_lock(mode, label=f"focus_window:{win.window_class}"):
+            return lock_err
+        try:
+            rt.mark_active("focus_window")
+            await asyncio.to_thread(bk.focus_window, win.address)
+            return {"ok": True, "window_id": win.stable_id}
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def ui_do_action(
@@ -140,8 +147,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Invoke an AT-SPI2 widget action directly (requires observation_id for element_id)."""
         win, _, _ = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"ui_do_action:{win.window_class}"):
-            return lock_err
         if obs_err := rt.check_observation(win, observation_id, require_id=True, consume=False):
             return obs_err
         snap = rt.perception.get_snapshot(win.stable_id)
@@ -160,14 +165,19 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=True, consume=True):
-            return obs_err
-        rt.input_guard.clear_abort()
-        rt.mark_active("ui_do_action")
-        target_name = rt.perception.do_atspi_action(win, element_id, action_name=action)
-        out: dict[str, Any] = {"ok": True, "target": target_name}
-        out.update(rt.refresh_post_action_obs(win, prev_els, verify))
-        return out
+        if lock_err := rt.acquire_mode_lock(mode, label=f"ui_do_action:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=True, consume=True):
+                return obs_err
+            rt.input_guard.clear_abort()
+            rt.mark_active("ui_do_action")
+            target_name = await asyncio.to_thread(rt.perception.do_atspi_action, win, element_id, action_name=action)
+            out: dict[str, Any] = {"ok": True, "target": target_name}
+            out.update(await asyncio.to_thread(rt.refresh_post_action_obs, win, prev_els, verify))
+            return out
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def click(
@@ -185,8 +195,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Click at 0..1000 window-relative coordinates OR by element_id (observation_id required for element_id, validated whenever passed)."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"click:{win.window_class}"):
-            return lock_err
         require_obs = element_id is not None and (x is None or y is None)
         if obs_err := rt.check_observation(win, observation_id, require_id=require_obs, consume=False):
             return obs_err
@@ -227,18 +235,27 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=require_obs, consume=True):
-            return obs_err
-        rt.input_guard.clear_abort()
-        rt.mark_active("click")
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
-        lx, ly = norm_to_window_logical(x, y, win)
-        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
-        rt.pointer.click(button, vx, vy, ew, eh, double=double, wayland_display=wdisp)
-        out: dict[str, Any] = {"ok": True, "logical": [lx, ly]}
-        out.update(rt.refresh_post_action_obs(win, prev_els, verify))
-        return out
+        if lock_err := rt.acquire_mode_lock(mode, label=f"click:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=require_obs, consume=True):
+                return obs_err
+            rt.input_guard.clear_abort()
+            rt.mark_active("click")
+
+            def _do_click() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
+                lx, ly = norm_to_window_logical(x, y, win)  # type: ignore[arg-type]
+                vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+                rt.pointer.click(button, vx, vy, ew, eh, double=double, wayland_display=wdisp)
+                out: dict[str, Any] = {"ok": True, "logical": [lx, ly]}
+                out.update(rt.refresh_post_action_obs(win, prev_els, verify))
+                return out
+
+            return await asyncio.to_thread(_do_click)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def drag(
@@ -254,8 +271,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Drag between 0..1000 window-relative coordinates."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"drag:{win.window_class}"):
-            return lock_err
         if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=False):
             return obs_err
         decision = await rt.evaluate_and_gate_async(
@@ -269,20 +284,29 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
-            return obs_err
-        rt.input_guard.clear_abort()
-        rt.mark_active("drag")
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
-        mons = bk.list_monitors()
-        lx1, ly1 = norm_to_window_logical(x1, y1, win)
-        lx2, ly2 = norm_to_window_logical(x2, y2, win)
-        vx1, vy1, ew, eh = logical_to_virtual_pointer(lx1, ly1, mons)
-        vx2, vy2, _, _ = logical_to_virtual_pointer(lx2, ly2, mons)
-        rt.pointer.drag(vx1, vy1, vx2, vy2, ew, eh, wayland_display=wdisp)
-        snap = rt.perception.issue_observation(win)
-        return {"ok": True, "observation_id": snap.observation_id}
+        if lock_err := rt.acquire_mode_lock(mode, label=f"drag:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
+                return obs_err
+            rt.input_guard.clear_abort()
+            rt.mark_active("drag")
+
+            def _do_drag() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
+                mons = bk.list_monitors()
+                lx1, ly1 = norm_to_window_logical(x1, y1, win)
+                lx2, ly2 = norm_to_window_logical(x2, y2, win)
+                vx1, vy1, ew, eh = logical_to_virtual_pointer(lx1, ly1, mons)
+                vx2, vy2, _, _ = logical_to_virtual_pointer(lx2, ly2, mons)
+                rt.pointer.drag(vx1, vy1, vx2, vy2, ew, eh, wayland_display=wdisp)
+                snap = rt.perception.issue_observation(win)
+                return {"ok": True, "observation_id": snap.observation_id}
+
+            return await asyncio.to_thread(_do_drag)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def scroll(
@@ -298,8 +322,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Scroll at 0..1000 window-relative coordinates."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"scroll:{win.window_class}"):
-            return lock_err
         if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=False):
             return obs_err
         decision = await rt.evaluate_and_gate_async(
@@ -314,17 +336,26 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
-            return obs_err
-        rt.input_guard.clear_abort()
-        rt.mark_active("scroll")
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
-        lx, ly = norm_to_window_logical(x, y, win)
-        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
-        rt.pointer.scroll(dx, dy, vx, vy, ew, eh, wayland_display=wdisp)
-        snap = rt.perception.issue_observation(win)
-        return {"ok": True, "observation_id": snap.observation_id}
+        if lock_err := rt.acquire_mode_lock(mode, label=f"scroll:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
+                return obs_err
+            rt.input_guard.clear_abort()
+            rt.mark_active("scroll")
+
+            def _do_scroll() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
+                lx, ly = norm_to_window_logical(x, y, win)
+                vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+                rt.pointer.scroll(dx, dy, vx, vy, ew, eh, wayland_display=wdisp)
+                snap = rt.perception.issue_observation(win)
+                return {"ok": True, "observation_id": snap.observation_id}
+
+            return await asyncio.to_thread(_do_scroll)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def type_text(
@@ -338,8 +369,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Type text into the target window (preserves clipboard on paste; terminal sudo/rm hard-blocked)."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"type_text:{win.window_class}"):
-            return lock_err
         snap = rt.perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
         decision = await rt.evaluate_and_gate_async(
@@ -355,17 +384,26 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        rt.input_guard.clear_abort()
-        rt.mark_active("type_text")
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
-        is_term = bool(TERMINAL_CLASSES.search(win.window_class))
-        rt.keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
-        if is_term and hasattr(rt.gate, "record_terminal_text"):
-            rt.gate.record_terminal_text(win.stable_id, text)
-        out: dict[str, Any] = {"ok": True}
-        out.update(rt.refresh_post_action_obs(win, prev_els, verify))
-        return out
+        if lock_err := rt.acquire_mode_lock(mode, label=f"type_text:{win.window_class}"):
+            return lock_err
+        try:
+            rt.input_guard.clear_abort()
+            rt.mark_active("type_text")
+
+            def _do_type() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
+                is_term = is_terminal_window(win)
+                rt.keyboard.type_text(text, use_clipboard=use_clipboard, is_terminal=is_term, wayland_display=wdisp)
+                if is_term and hasattr(rt.gate, "record_terminal_text"):
+                    rt.gate.record_terminal_text(win.stable_id, text)
+                out: dict[str, Any] = {"ok": True}
+                out.update(rt.refresh_post_action_obs(win, prev_els, verify))
+                return out
+
+            return await asyncio.to_thread(_do_type)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def press_keys(
@@ -379,8 +417,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Press a key or key combination (e.g. ['Ctrl', 'l']). Use unfocused=True in Watch Mode to send without stealing focus."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"press_keys:{win.window_class}"):
-            return lock_err
         snap = rt.perception.get_snapshot(win.stable_id)
         prev_els = list(snap.elements) if snap else []
         decision = await rt.evaluate_and_gate_async(
@@ -396,27 +432,36 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        rt.input_guard.clear_abort()
-        rt.mark_active("press_keys")
-        if unfocused and rt.active_mode(mode) == "watch" and hasattr(bk, "send_shortcut"):
-            mods = " ".join(
-                HYPR_MODIFIER_MAP[MODIFIER_MAP[k.strip().lower()]]
-                for k in keys
-                if k.strip().lower() in MODIFIER_MAP
-            )
-            raw_key = next((k for k in reversed(keys) if k.strip().lower() not in MODIFIER_MAP), "")
-            key = KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip())
-            bk.send_shortcut(mods, key, win.address)
-            out: dict[str, Any] = {"ok": True, "unfocused": True}
-        else:
-            if focus_err := rt.ensure_focused_and_assert(win, bk):
-                return focus_err
-            rt.keyboard.press_keys(keys, wayland_display=wdisp)
-            out = {"ok": True}
-        if TERMINAL_CLASSES.search(win.window_class) and hasattr(rt.gate, "record_terminal_keys"):
-            rt.gate.record_terminal_keys(win.stable_id, keys)
-        out.update(rt.refresh_post_action_obs(win, prev_els, verify))
-        return out
+        if lock_err := rt.acquire_mode_lock(mode, label=f"press_keys:{win.window_class}"):
+            return lock_err
+        try:
+            rt.input_guard.clear_abort()
+            rt.mark_active("press_keys")
+
+            def _do_press() -> dict[str, Any]:
+                if unfocused and rt.active_mode(mode) == "watch" and hasattr(bk, "send_shortcut"):
+                    mods = " ".join(
+                        HYPR_MODIFIER_MAP[MODIFIER_MAP[k.strip().lower()]]
+                        for k in keys
+                        if k.strip().lower() in MODIFIER_MAP
+                    )
+                    raw_key = next((k for k in reversed(keys) if k.strip().lower() not in MODIFIER_MAP), "")
+                    key = KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip())
+                    bk.send_shortcut(mods, key, win.address)
+                    out: dict[str, Any] = {"ok": True, "unfocused": True}
+                else:
+                    if focus_err := rt.ensure_focused_and_assert(win, bk):
+                        return focus_err
+                    rt.keyboard.press_keys(keys, wayland_display=wdisp)
+                    out = {"ok": True}
+                if is_terminal_window(win) and hasattr(rt.gate, "record_terminal_keys"):
+                    rt.gate.record_terminal_keys(win.stable_id, keys)
+                out.update(rt.refresh_post_action_obs(win, prev_els, verify))
+                return out
+
+            return await asyncio.to_thread(_do_press)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def hold_keys(
@@ -430,8 +475,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Hold key(s)/modifier(s) for exact duration_ms (20..10000 ms), optionally capturing a single burst contact sheet."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"hold_keys:{win.window_class}"):
-            return lock_err
         dur = max(20, min(10000, int(duration_ms)))
         bf = max(0, min(6, int(burst_frames)))
         decision = await rt.evaluate_and_gate_async(
@@ -447,47 +490,58 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        rt.input_guard.clear_abort()
-        rt.mark_active("hold_keys", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
+        if lock_err := rt.acquire_mode_lock(mode, label=f"hold_keys:{win.window_class}"):
+            return lock_err
+        try:
+            rt.input_guard.clear_abort()
+            rt.mark_active("hold_keys", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
 
-        done_ev = threading.Event()
-        burst_result: dict[str, Any] = {"path": None, "timestamps": []}
-        burst_thread: threading.Thread | None = None
-        if bf > 0:
-            def _run_burst() -> None:
-                p, ts_list = rt.capture_burst_frames(win, bk, dur, bf, done_ev)
-                burst_result["path"] = p
-                burst_result["timestamps"] = ts_list
+            def _do_hold_keys() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
 
-            burst_thread = threading.Thread(target=_run_burst, daemon=True)
-            burst_thread.start()
+                done_ev = threading.Event()
+                burst_result: dict[str, Any] = {"path": None, "timestamps": []}
+                burst_thread: threading.Thread | None = None
+                if bf > 0:
+                    def _run_burst() -> None:
+                        p, ts_list = rt.capture_burst_frames(win, bk, dur, bf, done_ev)
+                        burst_result["path"] = p
+                        burst_result["timestamps"] = ts_list
 
-        completed = rt.keyboard.hold_keys(
-            keys,
-            dur,
-            wayland_display=wdisp,
-            stop_check=rt.gate.is_stopped,
-        )
-        done_ev.set()
-        if burst_thread:
-            burst_thread.join(timeout=5.0)
+                    burst_thread = threading.Thread(target=_run_burst, daemon=True)
+                    burst_thread.start()
 
-        snap = rt.perception.issue_observation(win)
-        out: dict[str, Any] = {
-            "ok": completed,
-            "completed": completed,
-            "duration_ms": dur,
-            "observation_id": snap.observation_id,
-        }
-        if not completed:
-            out["reason"] = "EMERGENCY_STOP_ACTIVE"
-            out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
-        if burst_result["path"]:
-            out["burst_sheet_path"] = burst_result["path"]
-            out["frame_timestamps_ms"] = burst_result["timestamps"]
-        return out
+                completed = rt.keyboard.hold_keys(
+                    keys,
+                    dur,
+                    wayland_display=wdisp,
+                    stop_check=rt.gate.is_stopped,
+                )
+                if is_terminal_window(win) and hasattr(rt.gate, "record_terminal_keys"):
+                    rt.gate.record_terminal_keys(win.stable_id, keys)
+                done_ev.set()
+                if burst_thread:
+                    burst_thread.join(timeout=5.0)
+
+                snap = rt.perception.issue_observation(win)
+                out: dict[str, Any] = {
+                    "ok": completed,
+                    "completed": completed,
+                    "duration_ms": dur,
+                    "observation_id": snap.observation_id,
+                }
+                if not completed:
+                    out["reason"] = "EMERGENCY_STOP_ACTIVE"
+                    out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
+                if burst_result["path"]:
+                    out["burst_sheet_path"] = burst_result["path"]
+                    out["frame_timestamps_ms"] = burst_result["timestamps"]
+                return out
+
+            return await asyncio.to_thread(_do_hold_keys)
+        finally:
+            rt.release_transient_lock(mode)
 
     @mcp.tool()
     async def hold_mouse(
@@ -504,8 +558,6 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
     ) -> dict[str, Any]:
         """Hold a mouse button at 0..1000 window coordinates for exact duration_ms (20..10000 ms) with optional burst contact sheet."""
         win, bk, wdisp = rt.require_window(window_id, mode)
-        if lock_err := rt.acquire_mode_lock(mode, label=f"hold_mouse:{win.window_class}"):
-            return lock_err
         if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=False):
             return obs_err
         dur = max(20, min(10000, int(duration_ms)))
@@ -522,53 +574,62 @@ def register_act_tools(mcp: FastMCP, rt: DesktopRuntime) -> None:
         )
         if not decision.allowed:
             return decision.model_dump()
-        if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
-            return obs_err
-        rt.input_guard.clear_abort()
-        rt.mark_active("hold_mouse", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
-        if focus_err := rt.ensure_focused_and_assert(win, bk):
-            return focus_err
+        if lock_err := rt.acquire_mode_lock(mode, label=f"hold_mouse:{win.window_class}"):
+            return lock_err
+        try:
+            if obs_err := rt.check_observation(win, observation_id, require_id=False, consume=True):
+                return obs_err
+            rt.input_guard.clear_abort()
+            rt.mark_active("hold_mouse", ttl_seconds=max(15.0, (dur / 1000.0) + 10.0))
 
-        lx, ly = norm_to_window_logical(x, y, win)
-        vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
+            def _do_hold_mouse() -> dict[str, Any]:
+                if focus_err := rt.ensure_focused_and_assert(win, bk):
+                    return focus_err
 
-        done_ev = threading.Event()
-        burst_result: dict[str, Any] = {"path": None, "timestamps": []}
-        burst_thread: threading.Thread | None = None
-        if bf > 0:
-            def _run_burst() -> None:
-                p, ts_list = rt.capture_burst_frames(win, bk, dur, bf, done_ev)
-                burst_result["path"] = p
-                burst_result["timestamps"] = ts_list
+                lx, ly = norm_to_window_logical(x, y, win)
+                vx, vy, ew, eh = logical_to_virtual_pointer(lx, ly, bk.list_monitors())
 
-            burst_thread = threading.Thread(target=_run_burst, daemon=True)
-            burst_thread.start()
+                done_ev = threading.Event()
+                burst_result: dict[str, Any] = {"path": None, "timestamps": []}
+                burst_thread: threading.Thread | None = None
+                if bf > 0:
+                    def _run_burst() -> None:
+                        p, ts_list = rt.capture_burst_frames(win, bk, dur, bf, done_ev)
+                        burst_result["path"] = p
+                        burst_result["timestamps"] = ts_list
 
-        completed = rt.pointer.hold_mouse(
-            button,
-            vx,
-            vy,
-            ew,
-            eh,
-            dur,
-            wayland_display=wdisp,
-            stop_check=rt.gate.is_stopped,
-        )
-        done_ev.set()
-        if burst_thread:
-            burst_thread.join(timeout=5.0)
+                    burst_thread = threading.Thread(target=_run_burst, daemon=True)
+                    burst_thread.start()
 
-        snap = rt.perception.issue_observation(win)
-        out: dict[str, Any] = {
-            "ok": completed,
-            "completed": completed,
-            "duration_ms": dur,
-            "observation_id": snap.observation_id,
-        }
-        if not completed:
-            out["reason"] = "EMERGENCY_STOP_ACTIVE"
-            out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
-        if burst_result["path"]:
-            out["burst_sheet_path"] = burst_result["path"]
-            out["frame_timestamps_ms"] = burst_result["timestamps"]
-        return out
+                completed = rt.pointer.hold_mouse(
+                    button,
+                    vx,
+                    vy,
+                    ew,
+                    eh,
+                    dur,
+                    wayland_display=wdisp,
+                    stop_check=rt.gate.is_stopped,
+                )
+                done_ev.set()
+                if burst_thread:
+                    burst_thread.join(timeout=5.0)
+
+                snap = rt.perception.issue_observation(win)
+                out: dict[str, Any] = {
+                    "ok": completed,
+                    "completed": completed,
+                    "duration_ms": dur,
+                    "observation_id": snap.observation_id,
+                }
+                if not completed:
+                    out["reason"] = "EMERGENCY_STOP_ACTIVE"
+                    out["recovery"] = make_recovery("EMERGENCY_STOP_ACTIVE")
+                if burst_result["path"]:
+                    out["burst_sheet_path"] = burst_result["path"]
+                    out["frame_timestamps_ms"] = burst_result["timestamps"]
+                return out
+
+            return await asyncio.to_thread(_do_hold_mouse)
+        finally:
+            rt.release_transient_lock(mode)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent installer for agy-desktop-use on a stock Omarchy (Arch + Hyprland + Quickshell) system.
+# Idempotent installer for agy-desktop-operator on a stock Omarchy (Arch + Hyprland + Quickshell) system.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,19 +10,21 @@ UWSM_A11Y_FILE="${HOME}/.config/uwsm/env.d/70-accessibility"
 HYPR_BINDINGS_FILE="${HOME}/.config/hypr/bindings.lua"
 
 SKIP_BAR=0
+LINK_BAR=0
 SKIP_BINDING=0
 SKIP_A11Y=0
 
 for arg in "$@"; do
   case "$arg" in
     --skip-bar) SKIP_BAR=1 ;;
+    --link-bar) LINK_BAR=1 ;;
     --skip-binding) SKIP_BINDING=1 ;;
     --skip-a11y) SKIP_A11Y=1 ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./install.sh [--skip-bar] [--skip-binding] [--skip-a11y]
+Usage: ./install.sh [--skip-bar] [--link-bar] [--skip-binding] [--skip-a11y]
 
-Builds and installs agy-desktop-use for Antigravity Desktop & CLI on Omarchy:
+Builds and installs agy-desktop-operator for Antigravity Desktop & CLI on Omarchy:
   1. Checks system dependencies (does NOT run sudo automatically)
   2. Compiles pure-Wayland bin/wl-vptr (C99)
   3. Sets up Python venv (--system-site-packages for gi.Atspi) via uv
@@ -30,6 +32,7 @@ Builds and installs agy-desktop-use for Antigravity Desktop & CLI on Omarchy:
   5. Symlinks launchers into ~/.local/bin/
   6. Links Antigravity plugin (~/.gemini/config/plugins/desktop-use)
   7. Installs Omarchy Quickshell bar HUD (~/.config/omarchy/plugins/edgseu.agy-desktop-status)
+     (--link-bar symlinks the HUD folder directly to this repo for live dev updates)
   8. Configures UWSM accessibility env + D-Bus AT-SPI2 + Hyprland Super+Shift+Escape kill switch
 EOF
       exit 0
@@ -50,6 +53,9 @@ for cmd in gcc make pkg-config wayland-scanner uv hyprctl grim wtype wl-copy wl-
 done
 if ! command -v pnpm >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1; then
   missing_cmds+=("node/npm (or pnpm)")
+fi
+if ! pkg-config --exists wayland-client >/dev/null 2>&1; then
+  missing_cmds+=("wayland (wayland-client pkg-config)")
 fi
 if ! python3 -c "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi" >/dev/null 2>&1; then
   missing_cmds+=("python-gobject / at-spi2-core")
@@ -95,10 +101,19 @@ ln -sfn "${ROOT}/plugin" "${AGY_PLUGIN_LINK}"
 
 if (( SKIP_BAR == 0 )); then
   echo "==> [7/8] Installing Omarchy Quickshell bar HUD (${OMARCHY_PLUGIN_DIR})..."
-  mkdir -p "${OMARCHY_PLUGIN_DIR}/i18n"
-  cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/manifest.json" "${OMARCHY_PLUGIN_DIR}/"
-  cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/BarWidget.qml" "${OMARCHY_PLUGIN_DIR}/"
-  cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/i18n/en.json" "${OMARCHY_PLUGIN_DIR}/i18n/"
+  if (( LINK_BAR == 1 )); then
+    mkdir -p "$(dirname "${OMARCHY_PLUGIN_DIR}")"
+    rm -rf "${OMARCHY_PLUGIN_DIR}"
+    ln -sfn "${ROOT}/omarchy-plugin/${PLUGIN_ID}" "${OMARCHY_PLUGIN_DIR}"
+  else
+    if [[ -L "${OMARCHY_PLUGIN_DIR}" ]]; then
+      rm -f "${OMARCHY_PLUGIN_DIR}"
+    fi
+    mkdir -p "${OMARCHY_PLUGIN_DIR}/i18n"
+    cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/manifest.json" "${OMARCHY_PLUGIN_DIR}/"
+    cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/BarWidget.qml" "${OMARCHY_PLUGIN_DIR}/"
+    cp "${ROOT}/omarchy-plugin/${PLUGIN_ID}/i18n/en.json" "${OMARCHY_PLUGIN_DIR}/i18n/"
+  fi
   if command -v omarchy >/dev/null 2>&1; then
     omarchy plugin validate "${OMARCHY_PLUGIN_DIR}" || true
     if [[ -f "${HOME}/.config/omarchy/shell.json" ]] && ! grep -q "\"${PLUGIN_ID}\"" "${HOME}/.config/omarchy/shell.json"; then

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -18,7 +19,7 @@ from .input.pointer import PointerDriver
 from .models import PolicyDecision, WindowInfo
 from .notify import notify_user_event
 from .perception import PerceptionEngine, compute_semantic_diff
-from .policy import TERMINAL_CLASSES, PolicyGate
+from .policy import PolicyGate, is_file_manager_window, is_terminal_window
 from .recovery import make_recovery
 
 ALLOWED_PLAN_OPS = {
@@ -124,8 +125,9 @@ def preflight_plan(
     op_counts: Counter[str] = Counter()
     est_ms = 0.0
     step_delay_ms = max(0.0, float((defaults or {}).get("step_delay_ms", 0)))
-    is_term = bool(TERMINAL_CLASSES.search(win.window_class))
-    term_buf = ""
+    is_term = is_terminal_window(win)
+    term_buf = gate.get_terminal_buffer(win.stable_id) if is_term else ""
+    plan_buf = ""
 
     for idx in range(start_from, len(steps)):
         st = steps[idx]
@@ -153,11 +155,18 @@ def preflight_plan(
             est_ms += 40.0
         elif op == "type_text":
             txt = str(st.get("text") or "")
-            scan_txt = (term_buf + txt)[-256:] if is_term else txt
-            if reason := gate.check_hard_blocks("type_text", win=win, text=scan_txt):
-                return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
+            candidates = (txt, (plan_buf + txt)[-256:], (term_buf + txt)[-256:]) if is_term else (txt,)
+            for scan_txt in candidates:
+                if reason := gate.check_hard_blocks("type_text", win=win, text=scan_txt):
+                    return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
             if is_term:
-                term_buf = txt.splitlines()[-1][-128:] if ("\n" in txt or "\r" in txt) else (term_buf + txt)[-128:]
+                if "\n" in txt or "\r" in txt:
+                    tail = re.split(r"[\r\n]+", txt)[-1][-128:]
+                    term_buf = tail
+                    plan_buf = tail
+                else:
+                    term_buf = (term_buf + txt)[-128:]
+                    plan_buf = (plan_buf + txt)[-128:]
             est_ms += 60.0 + len(txt) * 3.0
         elif op in ("press_keys", "hold_keys"):
             ks = [str(k) for k in (st.get("keys") or [])]
@@ -167,10 +176,13 @@ def preflight_plan(
                 frag, clears = PolicyGate._keys_to_terminal_fragment(ks)
                 if clears:
                     term_buf = ""
+                    plan_buf = ""
                 elif frag:
                     term_buf = (term_buf + frag)[-128:]
-                    if reason := gate.check_hard_blocks("type_text", win=win, text=term_buf):
-                        return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
+                    plan_buf = (plan_buf + frag)[-128:]
+                    for scan_txt in (plan_buf, term_buf):
+                        if reason := gate.check_hard_blocks("type_text", win=win, text=scan_txt):
+                            return {"ok": False, "failed_step": idx, "decision": PolicyDecision(allowed=False, reason=reason, hard_blocked=True, recovery=make_recovery(reason))}
             est_ms += float(st.get("duration_ms", 300)) if op == "hold_keys" else 50.0
         elif op == "drag":
             est_ms += 40.0 + int(st.get("steps", 12)) * 9.0
@@ -281,7 +293,8 @@ class PlanRunner:
             snap_before = self.perception.get_snapshot(win.stable_id)
             prev_els = list(snap_before.elements) if snap_before else []
             mons = bk.list_monitors()
-            is_term = bool(TERMINAL_CLASSES.search(win.window_class))
+            is_term = is_terminal_window(win)
+            is_fm = is_file_manager_window(win)
             step_delay_s = max(0.0, float(defaults.get("step_delay_ms", 0)) / 1000.0)
             last_focus_check = 0.0
             last_hud_update = 0.0
@@ -367,6 +380,12 @@ class PlanRunner:
                                 match = next((e for e in els if e.element_id == int(st["element_id"])), None)
                                 if not match:
                                     raise ValueError(f"Step {idx}: element_id {st['element_id']} not found")
+                                if is_fm:
+                                    if hb := self.gate.check_hard_blocks("click", win=win, element_name=match.name):
+                                        job.status = "stopped"
+                                        job.reason = hb
+                                        job.recovery = make_recovery(hb)
+                                        break
                                 cx = (match.norm_bbox[0] + match.norm_bbox[2]) / 2.0
                                 cy = (match.norm_bbox[1] + match.norm_bbox[3]) / 2.0
                             else:
@@ -405,9 +424,14 @@ class PlanRunner:
                                 stop_check=lambda: self.gate.is_stopped() or job.cancel_event.is_set(),
                             )
                             if not ok:
-                                job.status = "stopped"
-                                job.reason = "EMERGENCY_STOP_ACTIVE"
-                                job.recovery = make_recovery("EMERGENCY_STOP_ACTIVE")
+                                if job.cancel_event.is_set() and not self.gate.is_stopped():
+                                    job.status = "cancelled"
+                                    job.reason = "PLAN_CANCELLED"
+                                    job.recovery = make_recovery("PLAN_CANCELLED", hint=f"Plan cancelled at step {idx}.")
+                                else:
+                                    job.status = "stopped"
+                                    job.reason = "EMERGENCY_STOP_ACTIVE"
+                                    job.recovery = make_recovery("EMERGENCY_STOP_ACTIVE")
                                 break
                         elif op == "hold_keys":
                             ok = self.keyboard.hold_keys(
@@ -417,13 +441,29 @@ class PlanRunner:
                                 stop_check=lambda: self.gate.is_stopped() or job.cancel_event.is_set(),
                             )
                             if not ok:
-                                job.status = "stopped"
-                                job.reason = "EMERGENCY_STOP_ACTIVE"
-                                job.recovery = make_recovery("EMERGENCY_STOP_ACTIVE")
+                                if job.cancel_event.is_set() and not self.gate.is_stopped():
+                                    job.status = "cancelled"
+                                    job.reason = "PLAN_CANCELLED"
+                                    job.recovery = make_recovery("PLAN_CANCELLED", hint=f"Plan cancelled at step {idx}.")
+                                else:
+                                    job.status = "stopped"
+                                    job.reason = "EMERGENCY_STOP_ACTIVE"
+                                    job.recovery = make_recovery("EMERGENCY_STOP_ACTIVE")
                                 break
                         elif op == "ui_do_action":
+                            eid = int(st["element_id"])
+                            if is_fm:
+                                snap_cur = self.perception.get_snapshot(win.stable_id)
+                                els = snap_cur.elements if snap_cur else self.perception.inspect_ui(win)
+                                match = next((e for e in els if e.element_id == eid), None)
+                                if match:
+                                    if hb := self.gate.check_hard_blocks("ui_do_action", win=win, element_name=match.name):
+                                        job.status = "stopped"
+                                        job.reason = hb
+                                        job.recovery = make_recovery(hb)
+                                        break
                             self.perception.do_atspi_action(
-                                win, int(st["element_id"]), action_name=str(st.get("action", "click"))
+                                win, eid, action_name=str(st.get("action", "click"))
                             )
                         elif op == "type_text":
                             txt = str(st.get("text") or "")
@@ -448,13 +488,20 @@ class PlanRunner:
                                     break
                                 time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
                         elif op == "wait_visual":
-                            bk.wait_for_visual_change(win.stable_id, timeout_ms=int(st.get("timeout_ms", 3000)))
+                            _sc = lambda: self.gate.is_stopped() or job.cancel_event.is_set()
+                            try:
+                                bk.wait_for_visual_change(
+                                    win.stable_id, timeout_ms=int(st.get("timeout_ms", 3000)), stop_check=_sc
+                                )
+                            except TypeError:
+                                bk.wait_for_visual_change(win.stable_id, timeout_ms=int(st.get("timeout_ms", 3000)))
                         elif op == "wait_ui":
                             self.perception.wait_for_ui(
                                 win,
                                 text=st.get("text"),
                                 role=st.get("role"),
                                 timeout_ms=int(st.get("timeout_ms", 3000)),
+                                stop_check=lambda: self.gate.is_stopped() or job.cancel_event.is_set(),
                             )
 
                         job.executed += 1

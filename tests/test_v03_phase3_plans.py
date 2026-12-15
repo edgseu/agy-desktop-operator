@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from agy_desktop_use.input.guard import ActiveInputRegistry
-from agy_desktop_use.input.keyboard import KeyboardDriver
-from agy_desktop_use.input.pointer import PointerDriver
-from agy_desktop_use.models import MonitorInfo, WindowInfo
-from agy_desktop_use.perception import PerceptionEngine
-from agy_desktop_use.plan_runner import PlanRunner, load_plan_file, preflight_plan
-from agy_desktop_use.policy import PolicyGate
+from agy_desktop_operator.input.guard import ActiveInputRegistry
+from agy_desktop_operator.input.keyboard import KeyboardDriver
+from agy_desktop_operator.input.pointer import PointerDriver
+from agy_desktop_operator.models import MonitorInfo, WindowInfo
+from agy_desktop_operator.perception import PerceptionEngine
+from agy_desktop_operator.plan_runner import PlanRunner, load_plan_file, preflight_plan
+from agy_desktop_operator.policy import PolicyGate
 
 
 def _win(cls: str = "gimp") -> WindowInfo:

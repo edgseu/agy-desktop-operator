@@ -72,7 +72,7 @@ class KeyboardDriver:
 
     def read_clipboard(self, wayland_display: str | None = None) -> str:
         res = subprocess.run(
-            ["wl-paste", "--no-newline"],
+            ["wl-paste", "--no-newline", "--type", "text/plain"],
             env=self._env(wayland_display),
             capture_output=True,
             text=True,
@@ -153,7 +153,7 @@ class KeyboardDriver:
             previous: str | None = None
             if preserve_clipboard:
                 try:
-                    previous = self.read_clipboard(wayland_display=wayland_display)
+                    previous = self.read_clipboard(wayland_display=wayland_display) or None
                 except Exception:
                     previous = None
             self.write_clipboard(text, wayland_display=wayland_display)

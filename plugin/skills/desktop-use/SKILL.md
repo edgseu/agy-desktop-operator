@@ -2,12 +2,12 @@
 name: desktop-use
 description: >
   Operate desktop GUI applications on Omarchy/Hyprland (Watch Mode) or an isolated
-  Headless Sway session (Background Mode) via the agy-desktop-use MCP server.
+  Headless Sway session (Background Mode) via the agy-desktop-operator MCP server.
   Use when the user asks to inspect, click, type into, or automate desktop GUI apps,
   or use their real system browser (Brave/Chrome).
 ---
 
-# Desktop Use Skill (v0.3)
+# Desktop Operator Skill (v0.4)
 
 ## 1. Policy, Locks & Recovery Rules
 1. Call `get_policy_summary()` once at the start of a desktop task to read `freedom_level`, `mode`, `subagent_model`, `scoped_windows`, `stopped`, `human_takeover`, and `task_locks`.

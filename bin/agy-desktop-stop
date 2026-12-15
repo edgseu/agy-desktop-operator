@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Latch the STOP file immediately (<1ms) before Python startup so any active agent halts at once.
+DATA_DIR="${AGY_DESKTOP_DATA_DIR:-${HOME}/.local/share/agy-desktop-operator}"
+mkdir -p "${DATA_DIR}"
+printf 'STOP\n' > "${DATA_DIR}/STOP"
 SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${SELF}")" && pwd)"
 exec "${SCRIPT_DIR}/agy-desktop" stop >/dev/null

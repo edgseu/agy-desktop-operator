@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from agy_desktop_use.backends.hyprland import HyprlandBackend, _lua_quote
-from agy_desktop_use.input.keyboard import KeyboardDriver
+from agy_desktop_operator.backends.hyprland import HyprlandBackend, _lua_quote
+from agy_desktop_operator.input.keyboard import KeyboardDriver
 
 
 def test_lua_quote_escapes_quotes_and_backslashes() -> None:
